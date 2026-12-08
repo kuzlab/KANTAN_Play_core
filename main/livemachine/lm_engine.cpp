@@ -450,11 +450,18 @@ void Engine::sendLeverCC(uint64_t nowUs)
 void Engine::publish()
 {
   uint32_t playing = 0, pending = 0, filled = 0;
+  bool barChange = _pendingStyle >= 0 || _pendingBpm >= 0 || _soloPendingStart >= 0 || _soloPendingStop;
   for (int s = 0; s < kSlots; ++s) {
-    if (_playing[s] && _clip[s]) { playing |= 1u << s; }
-    if (_toggle[s] || _pendingClip[s]) { pending |= 1u << s; }
+    const bool on = _playing[s] && _clip[s];
+    if (on) { playing |= 1u << s; }
+    // the play state changes at the bar head: a toggle, or a new clip that starts it
+    if (_toggle[s] || (_pendingClip[s] && _pendingPlay[s] && !on)) { pending |= 1u << s; }
     if (_clip[s] || _pendingClip[s]) { filled |= 1u << s; }
+    if (_toggle[s] || _pendingClip[s]) { barChange = true; }
   }
+  const bool progChange = _pendingProg != nullptr || _pendingTranspose != 0x7F;
+  _changeFlags.store((barChange ? 1u : 0u) | (progChange ? 2u : 0u), std::memory_order_relaxed);
+  _progPub.store((uint32_t)(_progBar & 0xFF) | ((uint32_t)(_prog ? _prog->length : 4) << 8), std::memory_order_relaxed);
   _playingMask.store(playing, std::memory_order_relaxed);
   _pendingMask.store(pending, std::memory_order_relaxed);
   _filledMask.store(filled, std::memory_order_relaxed);

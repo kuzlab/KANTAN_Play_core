@@ -75,7 +75,14 @@ public:
   // snapshot for LEDs / display
   bool     running() const     { return _running.load(std::memory_order_relaxed); }
   uint16_t playingMask() const { return (uint16_t)_playingMask.load(std::memory_order_relaxed); }
+  // slots that start or stop at the next bar head
   uint16_t pendingMask() const { return (uint16_t)_pendingMask.load(std::memory_order_relaxed); }
+  // anything at all (start/stop, a new clip, style, tempo, solo) waits for the next bar head
+  bool     barChangePending() const  { return _changeFlags.load(std::memory_order_relaxed) & 1; }
+  // a chord progression or key change waits for the end of the progression
+  bool     progChangePending() const { return _changeFlags.load(std::memory_order_relaxed) & 2; }
+  int      progBar() const     { return (int)(_progPub.load(std::memory_order_relaxed) & 0xFF); }
+  int      progLength() const  { return (int)(_progPub.load(std::memory_order_relaxed) >> 8); }
   uint16_t filledMask() const  { return (uint16_t)_filledMask.load(std::memory_order_relaxed); }
   int      soloSlot() const    { return _soloSlotPub.load(std::memory_order_relaxed); }
   uint32_t tickInBar() const   { return _tickPub.load(std::memory_order_relaxed); }
@@ -169,6 +176,8 @@ private:
   std::atomic<uint32_t> _tickPub{0};
   std::atomic<uint32_t> _barPub{0};
   std::atomic<uint32_t> _noteFlash{0};
+  std::atomic<uint32_t> _changeFlags{0};
+  std::atomic<uint32_t> _progPub{4u << 8};
 };
 
 } // namespace lm

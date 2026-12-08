@@ -171,6 +171,11 @@ struct UiState {
 };
 static UiState ui;
 
+// countdown pie (drawn by updatePie)
+static M5Canvas pie(&M5.Display);
+static uint32_t lastPieMs = 0;
+static int lastPieKey = -1;
+
 static void post(lm::Cmd type, int slot = -1, int value = 0, lm::Clip* clip = nullptr)
 {
   lm::Command c;
@@ -231,6 +236,7 @@ static void clearCanvas()
   redrawStrokes(1); delay(45);
   redrawStrokes(2); delay(45);
   M5.Display.fillScreen(TFT_BLACK);
+  lastPieKey = -1;           // the pie was cleared too
   ui.drawing.clear();
   ui.overlayShown = false;
   ui.meterShown = false;
@@ -514,6 +520,14 @@ static void initLeds()
   for (int i = 0; i < kp::def::hw::max_rgb_led; ++i) { setLed(i, 0, true); }
 }
 
+// LED rules (one look per state):
+//   colour     = the row (rhythm red, bass blue, upper yellow)
+//   brightness = playing (bright) or only filled (dim); empty slots are off
+//   slow pulse = the slot selected as the drawing target
+//   beat blink = starts or stops at the next bar head
+//   white flash on each note = solo
+// Top four: the style colours, the current style bright, the others dim;
+// the current one flashes white at each bar head.
 static void updateLeds(uint32_t now)
 {
   if (now - ui.lastLedMs < 15) { return; }
@@ -524,30 +538,37 @@ static void updateLeds(uint32_t now)
   const uint16_t playing = engine.playingMask(), pending = engine.pendingMask(), filled = engine.filledMask();
   const int solo = engine.soloSlot();
   const uint32_t flash = engine.noteFlash();
+  // 0..1..0 over 1.2 s (triangle, eased)
+  float ph = (float)(now % 1200) / 600.0f;
+  float tri = ph < 1.0f ? ph : 2.0f - ph;
+  const float pulse = tri * tri * (3.0f - 2.0f * tri);
 
   for (int s = 0; s < lm::kSlots; ++s) {
-    uint32_t mask = 1u << s;
-    uint32_t row = kRowLed[(int)lm::slotRow(s)];
-    bool sel = s == ui.selected;
-    uint32_t c = 0;
-    if (s == solo) {
-      c = (flash & mask) ? kWhite : row;                     // blinks with every solo note
-    } else if (pending & mask) {
-      c = beatOn ? (sel ? kWhite : row) : 0;
-    } else if (playing & mask) {
-      c = sel ? kWhite : row;
-    } else if (sel) {
-      c = scaleColor(kWhite, 1, 5);
-    } else if (filled & mask) {
-      c = scaleColor(row, 1, 8);
+    const uint32_t mask = 1u << s;
+    const uint32_t row = kRowLed[(int)lm::slotRow(s)];
+    const bool sel = s == ui.selected;
+    const bool on = playing & mask;
+    // brightness in 1/256
+    int level;
+    if (on) { level = 256; }
+    else if (filled & mask) { level = 40; }
+    else { level = sel ? 24 : 0; }          // an empty target still shows where it is
+    if (sel) {
+      // pulse between the level and a darker/brighter partner so it stays readable
+      int lo = on ? 70 : 10, hi = on ? 256 : 150;
+      level = lo + (int)((hi - lo) * pulse);
     }
+    uint32_t c = scaleColor(row, level, 256);
+    if (pending & mask) { c = beatOn ? row : 0; }
+    if (s == solo) { c = (flash & mask) ? kWhite : row; }
     setLed(s, c);
   }
   for (int i = 0; i < 4; ++i) {
-    uint32_t c = 0;
+    uint32_t c = lm::style(i).ledColor;
     if (i == ui.style) {
-      c = lm::style(i).ledColor;
       if (run && tick < (uint32_t)lm::kTicksPerStep) { c = kWhite; }   // bar head flash
+    } else {
+      c = scaleColor(c, 1, 8);
     }
     setLed(15 + i, c);
   }
@@ -560,6 +581,48 @@ static void updateLeds(uint32_t now)
 }
 
 static constexpr int kMeterX = 44, kMeterW = 80;
+
+// Countdown pie, top left. The wedge is what is left of the bar and shrinks
+// to nothing at the next bar head, where queued changes take effect. It is
+// bright while something is queued for that bar head and dim otherwise.
+// The thin outer ring does the same for the chord progression (key and
+// progression changes wait for its end).
+static constexpr int kPieSize = 30, kPieR = 10, kRingR0 = 12, kRingR1 = 14;
+
+static void updatePie(uint32_t now)
+{
+  if (now - lastPieMs < 30) { return; }
+  lastPieMs = now;
+  if (!pie.getBuffer()) {
+    pie.setColorDepth(16);
+    if (!pie.createSprite(kPieSize, kPieSize)) { return; }
+  }
+  const bool run = engine.running();
+  const uint32_t tick = engine.tickInBar();
+  const bool barPending = engine.barChangePending(), progPending = engine.progChangePending();
+  const int progLen = engine.progLength() > 0 ? engine.progLength() : 4;
+  const int progBar = engine.progBar();
+  const float barLeft = run ? 1.0f - (float)tick / (float)lm::kTicksPerBar : 1.0f;
+  const float progLeft = run ? 1.0f - ((float)progBar + (float)tick / lm::kTicksPerBar) / (float)progLen : 1.0f;
+  // redraw only when the picture changes (one degree steps)
+  const int key = ((int)(barLeft * 360.0f)) | ((int)(progLeft * 360.0f) << 9) | (barPending << 18) | (progPending << 19) | (run << 20);
+  if (key == lastPieKey) { return; }
+  lastPieKey = key;
+
+  const int c = kPieSize / 2;
+  const uint16_t barCol  = barPending  ? M5.Display.color888(255, 255, 255) : M5.Display.color888(90, 90, 90);
+  const uint16_t progCol = progPending ? M5.Display.color888(255, 190, 40)  : M5.Display.color888(60, 60, 60);
+  pie.fillSprite(TFT_BLACK);
+  pie.drawCircle(c, c, kPieR, M5.Display.color888(50, 50, 50));
+  if (run) {
+    // clockwise from 12 o'clock; what remains is drawn
+    const float a0 = -90.0f + 360.0f * (1.0f - barLeft);
+    if (barLeft > 0.003f) { pie.fillArc(c, c, 0, kPieR, a0, 270.0f, barCol); }
+    const float r0 = -90.0f + 360.0f * (1.0f - progLeft);
+    if (progLeft > 0.003f) { pie.fillArc(c, c, kRingR0, kRingR1, r0, 270.0f, progCol); }
+  }
+  pie.pushSprite(0, 0);
+}
 
 static void updateScreen(uint32_t now)
 {
@@ -600,6 +663,7 @@ static void ui_func(void*)
     handleTouch(now);
     updateLeds(now);
     updateScreen(now);
+    updatePie(now);
     saveStore(now);
     lm::Clip* old;
     while (engine.takeFreed(old)) { delete old; }
