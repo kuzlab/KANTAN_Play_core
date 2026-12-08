@@ -50,6 +50,8 @@ enum class PitchKind : uint8_t {
   Drum,   // value = absolute GM drum note
   Chord,  // value = chord tone index (0 = root, 1 = 3rd ...), wraps to octaves
   Scale,  // value = degree in the chord scale counted from the key tonic
+  ChordScale, // value = degree in the chord scale counted from the chord root
+  Approach,   // a half step above (value >= 0) or below the next bar's chord root
 };
 
 enum EventFlag : uint8_t {

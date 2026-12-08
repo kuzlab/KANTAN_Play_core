@@ -150,6 +150,8 @@ private:
   int   _pendingTranspose = 0x7F;
   Chord _chord;
   Chord _chordBase;           // the bar's chord after a sus4 resolves
+  Chord _nextChord;           // next bar's chord, for approach notes
+  bool  _jazz = false;        // style with jazz feel (voicings, triplet grid)
   bool  _susActive = false;
   bool  _fillBar = false;     // randomness: a fill in the last beat of this bar
   int   _fillKind = 0;

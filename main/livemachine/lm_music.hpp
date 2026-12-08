@@ -27,6 +27,7 @@ struct Progression {
 // A chord ready for pitch resolution.
 struct Chord {
   int8_t  root = 0;          // pitch class relative to the key tonic
+  Quality quality = Quality::Maj;
   uint8_t ntones = 3;
   int8_t  tones[4] = {0, 4, 7, 0};   // intervals above root
   int8_t  scale[7] = {0, 2, 4, 5, 7, 9, 11};  // chord scale, pitch classes from tonic
@@ -68,6 +69,8 @@ struct Style {
   float    ride;         // chance that a hat clip uses the ride cymbal
   bool     jazzFeel;     // walking bass, ride pattern, hi-hat foot on 2 and 4
   bool     rit;          // the lever pulled down also slows the tempo (ritardando)
+  uint8_t  nChordUpper;  // pads, comping and arpeggios use upper[0 .. nChordUpper)
+  uint8_t  leadFrom;     // leads use upper[leadFrom .. nUpper)
 };
 
 // Tick offset of a 16th inside the beat (0-3) for the style's swing.

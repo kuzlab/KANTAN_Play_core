@@ -522,6 +522,55 @@ static void testJazz()
   CHECK(r.eng.usPerTickQ8() == q8, "a tempo at the bar head after the lever lets go");
   r.post(Cmd::Stop); r.run(1); r.reclaim();
 
+  // everything in the jazz style sits on the triplet grid, voicings are
+  // rootless, and the walking bass approaches the next root by a half step
+  {
+    Runner j; j.eng.init(&j.sink, 1);
+    int compSlot = -1;
+    for (int s2 = 0; s2 < kSlots; ++s2) {
+      Clip* c = new Clip(); defaultClip(s2, 1, *c);
+      if (c->type == ClipType::Comp && compSlot < 0) compSlot = s2;
+      j.post(Cmd::ReplaceClip, s2, 1, c);
+    }
+    j.post(Cmd::Start);
+    j.bars(8);
+    int offTriplet = 0;
+    std::vector<int> bassFirst(9, -1), bassLast(9, -1);
+    const int compCh = compSlot >= 0 ? slotChannel(compSlot) : -1;
+    for (auto& e : j.sink.ev) {
+      if ((e.st & 0xF0) != 0x90 || e.d2 == 0) continue;
+      int inBeat = (int)(e.tick % kPPQN);
+      if (inBeat != 0 && inBeat != 32 && inBeat != 64) ++offTriplet;
+      int bar = (int)(e.tick / kTicksPerBar);
+      if (bar > 8) continue;
+      if ((e.st & 0x0F) == 5) { if (bassFirst[bar] < 0) bassFirst[bar] = e.d1; bassLast[bar] = e.d1; }
+    }
+    CHECK(offTriplet == 0, "jazz: %d note-ons off the triplet grid", offTriplet);
+    int approaches = 0;
+    for (int b = 0; b + 1 < 8; ++b) {
+      if (bassLast[b] < 0 || bassFirst[b + 1] < 0) continue;
+      int d = bassLast[b] - bassFirst[b + 1];
+      if (d == 1 || d == -1) ++approaches;
+    }
+    CHECK(approaches == 7, "walking bass: beat 4 a half step from the next root (%d of 7)", approaches);
+    CHECK(compSlot >= 0, "a comping slot in the jazz defaults");
+    j.post(Cmd::Stop); j.run(1); j.reclaim();
+
+    // the voicing alone (with all 15 slots the per-step cap thins it)
+    std::vector<int> g7;
+    Runner v; v.eng.init(&v.sink, 1);
+    for (int s2 : { 5, compSlot }) { Clip* c = new Clip(); defaultClip(s2, 1, *c); v.post(Cmd::ReplaceClip, s2, 1, c); }
+    v.post(Cmd::Start);
+    v.bars(2);
+    for (auto& e : v.sink.ev) {
+      if ((e.st & 0xF0) == 0x90 && e.d2 > 0 && (int)(e.st & 0x0F) == compCh && e.tick == (uint32_t)kTicksPerBar) g7.push_back(e.d1 % 12);
+    }
+    v.post(Cmd::Stop); v.run(1); v.reclaim();
+    // bar 1 of ii7-V7-IM7-VI7 is G7: rootless 3 13 b7 9 = B E F A
+    std::sort(g7.begin(), g7.end());
+    CHECK(g7 == std::vector<int>({ 4, 5, 9, 11 }), "G7 voiced as B E F A (got %d notes)", (int)g7.size());
+  }
+
   Runner k; k.eng.init(&k.sink, 2);
   const uint32_t rq = k.eng.usPerTickQ8();
   k.post(Cmd::Start); k.eng.setLever(-1.0f); k.bars(2);
