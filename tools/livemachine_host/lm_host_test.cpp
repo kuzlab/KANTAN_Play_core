@@ -136,7 +136,45 @@ static void printClip(const char* label, int slot, const Clip& c)
   printf("%s|\n", grid);
 }
 
+static void defaultClip(int slot, int styleIndex, Clip& c)
+{
+  Recipe r; makeDefaultRecipe(slot, r);
+  buildClip(slot, styleIndex, r, c);
+}
+
+static bool sameNotes(const Clip& a, const Clip& b)
+{
+  if (a.count != b.count || a.type != b.type) { return false; }
+  for (int i = 0; i < a.count; ++i) {
+    if (a.ev[i].step != b.ev[i].step || a.ev[i].value != b.ev[i].value || a.ev[i].len != b.ev[i].len) { return false; }
+  }
+  return true;
+}
+
 // ---------------------------------------------------------------- the tests
+static void testDefaults()
+{
+  printf("default recipes: every slot filled, each style its own variation\n");
+  for (int st = 0; st < kStyleCount; ++st) {
+    printf(" %s\n", style(st).name);
+    for (int s = 0; s < kSlots; ++s) {
+      Recipe r; makeDefaultRecipe(s, r);
+      CHECK(r.valid, "default recipe of slot %d is valid", s);
+      Clip c; CHECK(buildClip(s, st, r, c) && c.count > 0, "default clip of slot %d", s);
+      char label[16]; snprintf(label, sizeof(label), "default");
+      printClip(label, s, c);
+      Clip again; buildClip(s, st, r, again);
+      CHECK(sameNotes(c, again), "rebuilding gives the same clip (slot %d)", s);
+    }
+  }
+  int changed = 0;
+  for (int s = 0; s < kSlots; ++s) {
+    Clip a, b; defaultClip(s, 0, a); defaultClip(s, 3, b);
+    if (!sameNotes(a, b)) { ++changed; }
+  }
+  CHECK(changed >= 10, "CHILL and DANCE differ in most slots (%d of 15)", changed);
+}
+
 static void testTheory()
 {
   printf("theory\n");
@@ -259,7 +297,7 @@ static void testPerformance()
   Runner r;
   r.eng.init(&r.sink, 1);
   for (int s : { 0, 1, 5, 10, 11 }) {
-    Clip* c = new Clip(); makeDefaultClip(s, 1, *c);
+    Clip* c = new Clip(); defaultClip(s, 1, *c);
     r.post(Cmd::ReplaceClip, s, s == 0 || s == 1 ? 1 : 0, c);
   }
   r.post(Cmd::Start);
@@ -337,7 +375,7 @@ static void testBreakAndFill()
 {
   printf("lever extremes\n");
   Runner r; r.eng.init(&r.sink, 2);
-  for (int s : { 0, 5, 10 }) { Clip* c = new Clip(); makeDefaultClip(s, 2, *c); r.post(Cmd::ReplaceClip, s, 1, c); }
+  for (int s : { 0, 5, 10 }) { Clip* c = new Clip(); defaultClip(s, 2, *c); r.post(Cmd::ReplaceClip, s, 1, c); }
   r.post(Cmd::Start);
   r.bars(1);
   r.eng.setLever(-1.0f);
@@ -372,6 +410,7 @@ int main()
   testFeatures();
   testDeterminism();
   testUpperKinds();
+  testDefaults();
   testMic();
   testBreakAndFill();
   testPerformance();

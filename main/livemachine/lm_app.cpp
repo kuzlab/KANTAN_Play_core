@@ -14,6 +14,8 @@
 
 #include <M5Unified.h>
 #include <esp_timer.h>
+#include <nvs_flash.h>
+#include <nvs.h>
 #include <stdio.h>
 
 #include "../common_define.hpp"
@@ -149,6 +151,11 @@ struct UiState {
   int      leverDir = 0;
   uint32_t leverStartMs = 0;
 
+  lm::Recipe  recipe[lm::kSlots];   // what each slot was made from
+  uint16_t    recipeDirty = 0;      // slots to save
+  bool        settingsDirty = false;
+  uint32_t    lastChangeMs = 0;
+
   lm::Drawing drawing;
   bool     touching = false;
   int      lastX = 0, lastY = 0;
@@ -199,6 +206,7 @@ static void showOverlay(const char* l1, const char* l2 = nullptr, const char* l3
 {
   M5.Display.fillRect(kOverlayX, 0, kOverlayW, kOverlayH, TFT_BLACK);
   M5.Display.setFont(&fonts::Font2);
+  M5.Display.setTextSize(1);
   M5.Display.setTextDatum(top_right);
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
   const char* lines[3] = { l1, l2, l3 };
@@ -228,6 +236,85 @@ static void clearCanvas()
   ui.meterShown = false;
 }
 
+// ------------------------------------------------------------ persistence
+// Recipes and the music settings live in NVS, so generated clips come back
+// after a reboot. Saved 2 s after the last change (a flash write stalls
+// both cores for a few ms, so not on every turn of a dial).
+static nvs_handle_t nvs = 0;
+static constexpr uint32_t kStoreVersion = 0x4C4D0000u | (uint32_t)sizeof(lm::Recipe);
+static constexpr uint32_t kSaveDelayMs = 2000;
+
+static void markRecipeDirty(int slot) { ui.recipeDirty |= (uint16_t)(1u << slot); ui.lastChangeMs = millis(); }
+static void markSettingsDirty() { ui.settingsDirty = true; ui.lastChangeMs = millis(); }
+
+static void loadStore()
+{
+  if (nvs_open("livemachine", NVS_READWRITE, &nvs) != ESP_OK) {
+    nvs_flash_init();
+    if (nvs_open("livemachine", NVS_READWRITE, &nvs) != ESP_OK) { nvs = 0; }
+  }
+  auto getU8  = [](const char* k, int d) { uint8_t v;  return (nvs && nvs_get_u8(nvs, k, &v) == ESP_OK) ? (int)v : d; };
+  auto getI8  = [](const char* k, int d) { int8_t v;   return (nvs && nvs_get_i8(nvs, k, &v) == ESP_OK) ? (int)v : d; };
+  auto getU16 = [](const char* k, int d) { uint16_t v; return (nvs && nvs_get_u16(nvs, k, &v) == ESP_OK) ? (int)v : d; };
+  uint32_t ver = 0;
+  const bool ok = nvs && nvs_get_u32(nvs, "ver", &ver) == ESP_OK && ver == kStoreVersion;
+  for (int s = 0; s < lm::kSlots; ++s) {
+    char key[8]; snprintf(key, sizeof(key), "r%d", s);
+    lm::Recipe r;
+    size_t len = sizeof(r);
+    if (ok && nvs_get_blob(nvs, key, &r, &len) == ESP_OK && len == sizeof(r) && r.valid) {
+      ui.recipe[s] = r;
+    } else {
+      lm::makeDefaultRecipe(s, ui.recipe[s]);
+    }
+  }
+  if (ok) {
+    ui.style     = lm::clampv(getU8("style", kDefaultStyle), 0, lm::kStyleCount - 1);
+    ui.bpm       = lm::clampv(getU16("bpm", lm::style(ui.style).bpm), lm::kMinBpm, lm::kMaxBpm);
+    ui.prog      = lm::clampv(getU8("prog", 0), 0, lm::style(ui.style).nProgs - 1);
+    ui.transpose = lm::clampv(getI8("tr", 0), -5, 6);
+    ui.volume    = lm::clampv(getU8("vol", kDefaultVolume), 0, 100);
+  } else {
+    ui.style = kDefaultStyle;
+    ui.bpm = lm::style(ui.style).bpm;
+  }
+}
+
+static void saveStore(uint32_t now)
+{
+  if (!ui.recipeDirty && !ui.settingsDirty) { return; }
+  if (now - ui.lastChangeMs < kSaveDelayMs) { return; }
+  if (!nvs) { ui.recipeDirty = 0; ui.settingsDirty = false; return; }
+  nvs_set_u32(nvs, "ver", kStoreVersion);
+  for (int s = 0; s < lm::kSlots; ++s) {
+    if (!(ui.recipeDirty & (1u << s))) { continue; }
+    char key[8]; snprintf(key, sizeof(key), "r%d", s);
+    nvs_set_blob(nvs, key, &ui.recipe[s], sizeof(lm::Recipe));
+  }
+  if (ui.settingsDirty) {
+    nvs_set_u8(nvs, "style", (uint8_t)ui.style);
+    nvs_set_u16(nvs, "bpm", (uint16_t)ui.bpm);
+    nvs_set_u8(nvs, "prog", (uint8_t)ui.prog);
+    nvs_set_i8(nvs, "tr", (int8_t)ui.transpose);
+    nvs_set_u8(nvs, "vol", (uint8_t)ui.volume);
+  }
+  nvs_commit(nvs);
+  ui.recipeDirty = 0;
+  ui.settingsDirty = false;
+}
+
+// Rebuilds every slot in the current style (from the next bar head, keeping
+// which slots play).
+static void rebuildAll()
+{
+  for (int s = 0; s < lm::kSlots; ++s) {
+    if (!ui.recipe[s].valid) { continue; }
+    lm::Clip* c = new lm::Clip();
+    if (!lm::buildClip(s, ui.style, ui.recipe[s], *c)) { delete c; continue; }
+    post(lm::Cmd::ReplaceClip, s, 0, c);
+  }
+}
+
 static void generate()
 {
   lm::Features f;
@@ -242,15 +329,17 @@ static void generate()
     showOverlay("DRAW FIRST");
     return;
   }
+  lm::Recipe r;
+  r.f = f;
+  r.seed = lm::makeSeed(f, ui.selected, useMic ? &mf : nullptr);
+  r.valid = true;
   lm::Clip* c = new lm::Clip();
-  uint32_t seed = lm::makeSeed(f, ui.selected, useMic ? &mf : nullptr);
-  if (!lm::generateClip(ui.selected, ui.style, f, seed, *c)) { delete c; return; }
+  if (!lm::buildClip(ui.selected, ui.style, r, *c)) { delete c; return; }
+  ui.recipe[ui.selected] = r;
+  markRecipeDirty(ui.selected);
   char msg[32];
   snprintf(msg, sizeof(msg), "%s -> %d", lm::clipTypeName(c->type), ui.selected + 1);
-  const uint16_t mask = (uint16_t)(1u << ui.selected);
-  const bool silent = !(engine.playingMask() & mask) && !(engine.pendingMask() & mask);
-  post(lm::Cmd::ReplaceClip, ui.selected, 1, c);
-  if (silent) { post(lm::Cmd::Toggle, ui.selected); }   // so the new phrase is heard
+  post(lm::Cmd::ReplaceClip, ui.selected, 1, c);   // 1: plays from the next bar
   if (!engine.running()) { post(lm::Cmd::Start); }
   clearCanvas();
   showOverlay(msg);
@@ -311,6 +400,8 @@ static void handleButtons(uint32_t now)
       ui.bpm = lm::style(i).bpm;
       ui.prog = 0;
       post(lm::Cmd::SetStyle, -1, i);
+      rebuildAll();          // each style plays its own variation of every slot
+      markSettingsDirty();
       showMusicOverlay();
     }
   }
@@ -346,6 +437,7 @@ static void handleEncoders()
   if (delta[kEncVolume]) {
     ui.volume = lm::clampv(ui.volume + delta[kEncVolume] * 5, 0, 100);
     kp::system_registry->user_setting.setMasterVolume(ui.volume);
+    markSettingsDirty();
     char s[16]; snprintf(s, sizeof(s), "VOL %d", ui.volume);
     showOverlay(s);
   }
@@ -373,6 +465,7 @@ static void handleEncoders()
       ui.transpose = lm::clampv(ui.transpose + delta[kEncJog], -5, 6);
       post(lm::Cmd::SetTranspose, -1, ui.transpose);
     }
+    markSettingsDirty();
     showMusicOverlay();
   }
 }
@@ -466,6 +559,8 @@ static void updateLeds(uint32_t now)
   }
 }
 
+static constexpr int kMeterX = 44, kMeterW = 80;
+
 static void updateScreen(uint32_t now)
 {
   if (ui.overlayShown && (int32_t)(now - ui.overlayUntil) >= 0) {
@@ -475,13 +570,21 @@ static void updateScreen(uint32_t now)
   }
   if (ui.micMix > 0 && now - ui.lastMeterMs >= 50) {
     ui.lastMeterMs = now;
-    int w = (int)(mic.level() * 80.0f);
-    M5.Display.fillRect(4, lm::kCanvasH - 6, 80, 4, M5.Display.color888(40, 40, 40));
-    M5.Display.fillRect(4, lm::kCanvasH - 6, w, 4, M5.Display.color888(80, 255, 120));
+    // mic input level, shown only while the mic is mixed in
+    int w = (int)(mic.level() * kMeterW);
+    if (!ui.meterShown) {
+      M5.Display.setFont(&fonts::Font0);
+      M5.Display.setTextSize(1);
+      M5.Display.setTextDatum(bottom_left);
+      M5.Display.setTextColor(M5.Display.color888(80, 255, 120), TFT_BLACK);
+      M5.Display.drawString("MIC IN", 4, lm::kCanvasH - 2);
+    }
+    M5.Display.fillRect(kMeterX, lm::kCanvasH - 8, kMeterW, 5, M5.Display.color888(40, 40, 40));
+    M5.Display.fillRect(kMeterX, lm::kCanvasH - 8, w, 5, M5.Display.color888(80, 255, 120));
     ui.meterShown = true;
   } else if (ui.micMix == 0 && ui.meterShown) {
     ui.meterShown = false;
-    M5.Display.fillRect(4, lm::kCanvasH - 6, 80, 4, TFT_BLACK);
+    M5.Display.fillRect(0, lm::kCanvasH - 12, kMeterX + kMeterW, 12, TFT_BLACK);
   }
 }
 
@@ -497,6 +600,7 @@ static void ui_func(void*)
     handleTouch(now);
     updateLeds(now);
     updateScreen(now);
+    saveStore(now);
     lm::Clip* old;
     while (engine.takeFreed(old)) { delete old; }
     vTaskDelay(pdMS_TO_TICKS(3));
@@ -570,17 +674,17 @@ static void init(void)
   kp::task_i2s_audio_hook = audio_hook;
   mic.setSensitivity(kMicSensitivity);
 
-  // engine + built-in clips (not playing until a button is pressed)
+  // saved recipes and settings (built-in recipes for slots never generated)
+  loadStore();
+  kp::system_registry->user_setting.setMasterVolume(ui.volume);
+
+  // engine + a clip in every slot (not playing until a button is pressed)
   sink.patient = true;
-  engine.init(&sink, kDefaultStyle);
-  ui.style = kDefaultStyle;
-  ui.bpm = lm::style(kDefaultStyle).bpm;
-  for (int s = 0; s < lm::kSlots; ++s) {
-    lm::Clip* c = new lm::Clip();
-    lm::makeDefaultClip(s, kDefaultStyle, *c);
-    if (c->empty()) { delete c; continue; }
-    post(lm::Cmd::ReplaceClip, s, 0, c);
-  }
+  engine.init(&sink, ui.style);
+  if (ui.bpm != lm::style(ui.style).bpm) { post(lm::Cmd::SetTempo, -1, ui.bpm); }
+  if (ui.prog != 0) { post(lm::Cmd::SetProg, -1, ui.prog); }
+  if (ui.transpose != 0) { post(lm::Cmd::SetTranspose, -1, ui.transpose); }
+  rebuildAll();
   engine.drainCommands();
   sink.patient = false;
 

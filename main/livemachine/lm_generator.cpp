@@ -4,6 +4,7 @@
 #include "lm_generator.hpp"
 
 #include <math.h>
+#include <initializer_list>
 
 namespace lm {
 
@@ -365,7 +366,8 @@ static void genUpper(const Style& st, const Features& f, Rng& rng, Clip& c)
 }
 
 // ---------------------------------------------------------------------------
-bool generateClip(int slot, int styleIndex, const Features& f, uint32_t seed, Clip& out)
+bool generateClip(int slot, int styleIndex, const Features& f, uint32_t seed, Clip& out,
+                 bool allowRoleBreak)
 {
   out = Clip();
   if (!f.valid) { return false; }
@@ -375,7 +377,7 @@ bool generateClip(int slot, int styleIndex, const Features& f, uint32_t seed, Cl
   out.channel = slotChannel(slot);
   out.programSlot = (uint8_t)rng.range(kMaxPrograms);
 
-  const bool breakRole = rng.chance(st.roleBreak);
+  const bool breakRole = rng.chance(st.roleBreak) && allowRoleBreak;
   switch (slotRow(slot)) {
   case Row::Rhythm:
     out.channel = kDrumChannel;
@@ -408,57 +410,106 @@ bool generateClip(int slot, int styleIndex, const Features& f, uint32_t seed, Cl
 }
 
 // ---------------------------------------------------------------------------
-void makeDefaultClip(int slot, int styleIndex, Clip& c)
+bool buildClip(int slot, int styleIndex, const Recipe& r, Clip& out)
 {
-  c = Clip();
-  c.channel = slotChannel(slot);
-  auto drum = [&](int step, int note, int vel, float prob = 1.0f) {
-    Event e; e.step = (uint8_t)step; e.vel = (uint8_t)vel; e.prob = prob8(prob);
-    e.kind = PitchKind::Drum; e.value = (int8_t)note; c.add(e);
-  };
-  auto chord = [&](int step, int len, int idx, int oct, int vel, float prob = 1.0f) {
-    Event e; e.step = (uint8_t)step; e.len = (uint8_t)len; e.vel = (uint8_t)vel; e.prob = prob8(prob);
-    e.kind = PitchKind::Chord; e.value = (int8_t)idx; e.octave = (int8_t)oct; c.add(e);
-  };
+  if (!r.valid) { out = Clip(); return false; }
+  uint32_t seed = hashMix(r.seed, 0x9E3779B9u * (uint32_t)(styleIndex + 1));
+  return generateClip(slot, styleIndex, r.f, seed ? seed : 1, out, !r.fixedRole);
+}
 
-  switch (slot) {
-  case 0:   // kick + snare
-    c.type = ClipType::DrumKick;
-    drum(0, KICK, 112); drum(6, KICK, 90, 0.6f); drum(8, KICK, 105); drum(10, KICK, 80, 0.4f);
-    drum(4, SNARE, 105); drum(12, SNARE, 108); drum(15, SNARE, 45, 0.4f);
-    break;
-  case 1:   // hats
-    c.type = ClipType::DrumHat;
-    for (int s = 0; s < kSteps; s += 2) { drum(s, CLOSED_HH, (s % 4 == 0) ? 85 : 68); }
-    drum(7, CLOSED_HH, 45, 0.5f); drum(14, OPEN_HH, 70, 0.7f);
-    break;
-  case 2:   // percussion
-    c.type = ClipType::Percussion;
-    drum(0, LO_CONGA, 90); drum(3, MUTE_CONGA, 70); drum(6, OPEN_CONGA, 85);
-    drum(10, MUTE_CONGA, 70, 0.7f); drum(12, LO_CONGA, 90); drum(14, OPEN_CONGA, 75, 0.6f);
-    for (int s = 0; s < kSteps; s += 2) { drum(s + 1, SHAKER, 50, 0.8f); }
-    break;
-  case 5:   // root bass
-    c.type = ClipType::Bass; c.baseNote = 36; c.rangeLow = -3; c.rangeHigh = 10;
-    chord(0, 3, 0, 0, 110); chord(3, 3, 0, 0, 90); chord(6, 2, 2, 0, 95, 0.8f);
-    chord(8, 3, 0, 0, 105); chord(11, 3, 0, 1, 90, 0.7f); chord(14, 2, 2, 0, 90, 0.8f);
-    break;
-  case 10:  // pad
-    c.type = ClipType::Pad; c.baseNote = 60; c.programSlot = 1;
-    for (int v = 0; v < 3; ++v) { chord(0, 16, v + 1, -1, 72); }
-    break;
-  case 11:  // arpeggio
-    c.type = ClipType::Arp; c.baseNote = 60; c.programSlot = 0;
-    {
-      static constexpr int8_t pat[8] = { 0, 1, 2, 3, 4, 3, 2, 1 };
-      for (int s = 0; s < kSteps; s += 2) { chord(s, 2, pat[s / 2], 0, (s % 4 == 0) ? 92 : 75, (s % 4 == 0) ? 1.0f : 0.8f); }
+// ------------------------------------------------------------ default recipes
+// Synthetic drawings, in units of the canvas (u: 0 left .. 1 right,
+// v: 0 top .. 1 bottom).
+namespace {
+struct Pen {
+  Drawing d;
+  uint32_t t = 0;
+  void stroke(const float (*uv)[2], int n, int msPerPx = 4)
+  {
+    d.beginStroke();
+    float px = 0, py = 0;
+    for (int i = 0; i < n; ++i) {
+      float x = uv[i][0] * (kCanvasW - 1), y = uv[i][1] * (kCanvasH - 1);
+      if (i > 0) {
+        float len = sqrtf((x - px) * (x - px) + (y - py) * (y - py));
+        int steps = (int)(len / 4.0f) + 1;
+        for (int k = 1; k < steps; ++k) {
+          float a = (float)k / steps;
+          t += (uint32_t)msPerPx * 4;
+          d.addPoint((int)(px + (x - px) * a), (int)(py + (y - py) * a), t);
+        }
+        t += (uint32_t)msPerPx * 4;
+      }
+      d.addPoint((int)x, (int)y, t);
+      px = x; py = y;
     }
-    break;
-  default:
-    c.clear();
-    return;
   }
-  applyStyleProgram(c, styleIndex);
+  void zigzag(float v, float amp, int teeth, int ms = 3)
+  {
+    float uv[33][2]; int n = 0;
+    for (int i = 0; i <= teeth && n < 33; ++i) { uv[n][0] = 0.02f + 0.96f * i / teeth; uv[n][1] = v + ((i & 1) ? -amp : amp); ++n; }
+    stroke(uv, n, ms);
+  }
+  void waves(float v, float amp, float periods, int ms = 5)
+  {
+    float uv[49][2];
+    for (int i = 0; i < 49; ++i) { float u = i / 48.0f; uv[i][0] = 0.02f + 0.96f * u; uv[i][1] = v - amp * sinf(u * periods * 6.2831853f); }
+    stroke(uv, 49, ms);
+  }
+  void line(float v0, float v1, int ms = 8)
+  {
+    const float uv[2][2] = { { 0.02f, v0 }, { 0.98f, v1 } };
+    stroke(uv, 2, ms);
+  }
+  void circle(float cu, float cv, float r, int ms = 5)
+  {
+    float uv[41][2];
+    for (int i = 0; i < 41; ++i) {
+      float a = 6.2831853f * i / 40;
+      uv[i][0] = cu + r * cosf(a) * (float)kCanvasH / kCanvasW; uv[i][1] = cv + r * sinf(a);
+    }
+    stroke(uv, 41, ms);
+  }
+  // dots at the centres of the given 16th columns
+  void dots(float v, std::initializer_list<int> steps)
+  {
+    for (int s : steps) { dot((s + 0.5f) / kSteps - 0.005f, v); }
+  }
+  void dot(float u, float v)
+  {
+    const float uv[2][2] = { { u, v }, { u + 0.01f, v + 0.01f } };
+    stroke(uv, 2, 10);
+  }
+};
+} // namespace
+
+void makeDefaultRecipe(int slot, Recipe& r)
+{
+  Pen p;
+  switch (slot) {
+  // rhythm row: low = kick, middle = snare, high = hats
+  case 0:  p.dots(0.86f, { 0, 3, 8, 10 }); break;                       // kick
+  case 1:  p.dots(0.52f, { 4, 7, 12, 15 }); break;                      // snare
+  case 2:  p.zigzag(0.16f, 0.04f, 16, 2); break;                        // hats
+  case 3:  p.dots(0.84f, { 0, 6, 11 }); p.dots(0.60f, { 4, 12 }); break; // kick variation
+  case 4:  p.dots(0.18f, { 2, 6, 10, 14 }); break;                      // off-beat hats
+  // bass row
+  case 5:  p.line(0.60f, 0.55f); break;
+  case 6:  p.circle(0.50f, 0.55f, 0.22f); break;
+  case 7:  p.zigzag(0.55f, 0.15f, 10); break;
+  case 8:  p.waves(0.50f, 0.28f, 3.0f); break;
+  case 9:  p.dot(0.20f, 0.60f); p.dot(0.45f, 0.40f); p.dot(0.80f, 0.55f); break;
+  // upper row: line = pad, circle = arpeggio, zigzag = comping, waves = lead, dots = fx
+  case 10: p.line(0.45f, 0.40f); break;
+  case 11: p.circle(0.50f, 0.40f, 0.22f); break;
+  case 12: p.zigzag(0.40f, 0.18f, 16); break;
+  case 13: p.waves(0.40f, 0.28f, 3.0f); break;
+  default: p.dot(0.25f, 0.20f); p.dot(0.75f, 0.15f); break;
+  }
+  extractFeatures(p.d, r.f);
+  r.seed = makeSeed(r.f, slot, nullptr);
+  r.valid = r.f.valid;
+  r.fixedRole = true;
 }
 
 } // namespace lm
