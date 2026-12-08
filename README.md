@@ -1,79 +1,59 @@
-# KANTAN Play Core（かんぷれ）アプリケーション  
-# KANTAN Play Core Application
+# かんぷれ魔改造ブランチ：ライブアレンジ・マシン（非公式）
+
+> **これは KANTAN Play（かんぷれ）の公式リポジトリではありません。**
+> 個人がかんぷれのファームウェアを改造して遊んでいるフォークです。InstaChord株式会社とは関係がなく、内容について本家へ問い合わせないでください。
+> 本家はこちら: [InstaChord/KANTAN_Play_core](https://github.com/InstaChord/KANTAN_Play_core)
+
+*An unofficial, hobby fork of the KANTAN Play core firmware. Not affiliated with InstaChord Corp. Please don't send questions about this fork to the original project.*
 
 ---
 
-## 概要 / Overview
+## なにをしているか
 
-KANTAN Play Core（通称：かんぷれ）は、M5Stack Core2 以降の機種で動作するオープンソース音楽ガジェットです。  
-このプログラムは、専用ハードウェア「KANTAN Play base」と組み合わせてご利用ください。  
-KANTAN Play baseは、スイッチ類、MIDI音源、アンプ回路、バッテリー、各種インターフェイスを内蔵した専用デバイスです。  
-KANTAN Play baseが接続されていない場合は、プログラムは起動しません。
+かんぷれ（KANTAN Play core + base）のハードはそのままに、まったく別の遊び方をするファームを載せています。
 
-KANTAN Play Core is an open-source music gadget for M5Stack Core2 or later devices.  
-This program is designed to be used together with the dedicated hardware "KANTAN Play base."  
-KANTAN Play base is a special hardware device that includes switches, a MIDI sound source, amplifier circuit, battery, and various interfaces.  
-The program will not start if KANTAN Play base is not connected.
+**ライブアレンジ・マシン**: 画面に指で模様を描くと、それをもとにドラム、ベース、上モノのフレーズが生まれます。15個のボタンでフレーズを重ねたり抜いたりし、レバーで盛り上げたり落としたりしながら、その場で曲を組み立てていきます。
 
----
+- 3段×5個のボタンがそれぞれクリップ（下段＝リズム、中段＝ベース、上段＝上モノ）。押すと次の小節の頭から鳴る／止まる
+- 線の形（高さ、ギザギザ具合、密度など）から、その段に合ったフレーズを生成
+- 上の4ボタンで曲調を切り替え（CHILL／POP／ROCK／DANCE）。ジョグで転調、コード進行も変えられる
+- レバーを右に倒すと盛り上げ、左に倒すと盛り下げ（ハイハットの細分化、フィル、ブレイク）
+- ボタン長押しで、そのパートのアドリブソロ
+- ヘッドセットのマイクを挿すと、手拍子や声の特徴も生成に混ぜられる
 
-## 特徴 / Features
+設計の詳細は仕様書 [docs/livemachine/spec_kantan_play_live_machine.md](./docs/livemachine/spec_kantan_play_live_machine.md)、実装と操作の割り当ては [main/livemachine/README.md](./main/livemachine/README.md) にあります。
 
-- 指一本で簡単にコード演奏が可能  
-  Play chords easily with just one finger  
-- オープンソースによる自由なカスタマイズ  
-  Freely customizable thanks to open-source design  
-- ソフトウェアと専用ハードウェアの組み合わせに最適化  
-  Optimized for use with dedicated hardware  
+## 状態
 
----
+**試作です。** 実機で音は出ますが、まだ挙動を詰めている途中です。気づいた問題は [Issues](https://github.com/kuzlab/KANTAN_Play_core/issues) にまとめています。
 
-## インストール方法 / Installation
+## ビルドと書き込み
 
-1. このリポジトリをクローンします。  
-   Clone this repository.
-2. 必要な依存関係をインストールします。  
-   Install required dependencies.
-3. ビルドしてM5Stack Core2（以降）に書き込みます。  
-   Build and flash to your M5Stack Core2 (or later).
+```sh
+pio run -e livemachine_s3            # ビルド
+pio run -e livemachine_s3 -t upload  # 書き込み（CoreS3をUSBでつなぐ）
+```
 
----
+対象は KANTAN Play core（M5Stack CoreS3 系）と KANTAN Play base の組み合わせです。
 
-## ドキュメント / Documentation
+実機なしでも、PC上で生成とシーケンサーのテストができます（MIDIファイル `lm_demo.mid` も書き出します）。
 
-- [開発ドキュメント一覧](./docs/development/README.md) — KANTAN Play core / Sampler の資料案内
-- [アーキテクチャ](./docs/development/core/architecture.md) — KANTAN Play core の構成とビルド方法
-- [HTTP API](./docs/development/core/api.md) — ブラウザからSD上のソング／コード進行を操作するAPI
-- [ソング形式](./docs/development/core/song-format.md) — ソングデータ形式
-- [Sampler 製品仕様](./docs/development/sampler/product-spec.md) — KANTAN Sampler のUI・体験仕様
-- [Sampler プログラム仕様](./docs/development/sampler/program-spec.md) — 実装仕様とデータ形式
-- [Sampler 開発ガイド](./docs/development/sampler/development.md) — ビルド・書き込み・開発方針
+```sh
+make -C tools/livemachine_host test
+```
 
-### 公開用ファームウェア
+### 元のかんぷれに戻す
 
-- `docs/` はGitHub Pagesで公開する書き込みページ、Web UI、現行ファームウェアを置くディレクトリです。
-- `ota_bin/` はビルドで更新される**現行OTAバイナリのみ**を置きます。
-- 過去のOTAバイナリは [archive/firmware](./archive/firmware/README.md) に保管しています。
+このファームを書き込むと、本来のかんぷれの機能は使えなくなります。戻すときは、本家の公式ブラウザ書き込みページで公式ファームを書き直してください。改造ファームの書き込みは自己責任でお願いします。
 
----
+## 本家との差分
 
-## ライセンス / License
+- 追加: `main/livemachine/`（ファーム本体）、`tools/livemachine_host/`（PCテスト）、`docs/livemachine/`（仕様書）
+- 本家ファイルへの変更は、`KANPLAY_LIVEMACHINE` で囲った数十行と、`platformio.ini` の `livemachine_s3` 環境の追加だけです。通常のかんぷれ／Samplerのビルドには影響しません
+- 本家のREADMEは [README_upstream.md](./README_upstream.md) に残しています
 
-- このリポジトリ全体はMITライセンスの下で公開されています。詳細は [LICENSE](./LICENSE) をご覧ください。  
-  The main repository is licensed under the MIT License. See [LICENSE](./LICENSE) for details.
+## ライセンス
 
-- `main/kantan-music/` フォルダ内の KANTAN Music API は、別のライセンス条件が適用されます。詳細は [main/kantan-music/LICENSE_KANTAN_MUSIC.md](./main/kantan-music/LICENSE_KANTAN_MUSIC.md) をご覧ください。  
-  The `main/kantan-music/` folder contains the KANTAN Music API, which is subject to a separate license. See [main/kantan-music/LICENSE_KANTAN_MUSIC.md](./main/kantan-music/LICENSE_KANTAN_MUSIC.md) for details.
-
----
-
-## お問い合わせ / Contact
-
-- 技術的なご質問は、[GitHub Issues](https://github.com/InstaChord/KANTAN_Play_core/issues) からご連絡ください。
-- その他のお問い合わせは、[公式WEBサイトのコンタクトフォーム](https://instachord.com/contact/) よりご連絡ください。
-
-For technical questions, please use [GitHub Issues](https://github.com/InstaChord/KANTAN_Play_core/issues).
-For other inquiries, please contact us via our [official website contact form](https://en.instachord.com/#contact).
-
-
----
+- 元のコードの著作権は InstaChord Corp. にあり、MITライセンスです（[LICENSE](./LICENSE)）。このフォークでの追加分も同じくMITライセンスとします
+- `main/kantan-music/` の KANTAN Music API は別のライセンス条件です（[main/kantan-music/LICENSE_KANTAN_MUSIC.md](./main/kantan-music/LICENSE_KANTAN_MUSIC.md)）
+- 「KANTAN Play」「かんぷれ」は本家の名称です。このリポジトリは、それを改造して遊んでいることを示すためだけに名前を使っています
