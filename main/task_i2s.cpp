@@ -150,6 +150,10 @@ static esp_err_t _i2s_read(void* buf, size_t len, size_t* result, TickType_t tic
 
 #endif
 
+#if defined (KANPLAY_LIVEMACHINE)
+void (*task_i2s_audio_hook)(int32_t* buf, size_t samples) = nullptr;
+#endif
+
 static int32_t* bufdata = nullptr;
 static constexpr const size_t buf_size = (i2s_dma_frame_num) * sizeof(int32_t);
 
@@ -229,6 +233,9 @@ void task_i2s_t::task_func(task_i2s_t* me)
     system_registry->task_status.setWorking(system_registry_t::reg_task_status_t::bitindex_t::TASK_I2S);
 
     // マスターボリュームのレンジ0~100を 1~256に変換
+#if defined (KANPLAY_LIVEMACHINE)
+    if (task_i2s_audio_hook) { task_i2s_audio_hook(i2sbuf, i2s_dma_frame_num); }
+#endif
     int32_t target_volume = system_registry->user_setting.getMasterVolume() << 8;
     if (target_volume > 25600) { target_volume = 25600; }
 

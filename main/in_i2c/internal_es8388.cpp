@@ -184,7 +184,12 @@ void internal_es8388_t::setInVolume(uint8_t volume)
     volume = 15;
   }
   _in_volume = volume;
+#if defined (KANPLAY_LIVEMACHINE)
+  // split input: the left (synth) channel keeps 0 dB, only the mic gets gain
+  volume = _split_input ? volume : volume * 0x11;
+#else
   volume = volume * 0x11;
+#endif
   uint8_t reg_data_set[] = {
   9, volume,
   };
@@ -194,7 +199,13 @@ void internal_es8388_t::setInVolume(uint8_t volume)
 void internal_es8388_t::setExternalInput(bool enabled)
 {
   // LINSEL/RINSEL: 00=INPUT1, 01=INPUT2.
+#if defined (KANPLAY_LIVEMACHINE)
+  // Keep the synth on the left ADC channel and take the mic on the right one.
+  _split_input = enabled;
+  writeRegister8(10, enabled ? 0x10 : 0x00);
+#else
   writeRegister8(10, enabled ? 0x50 : 0x00);
+#endif
 }
 
 //-------------------------------------------------------------------------

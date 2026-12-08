@@ -2,7 +2,8 @@
 // Copyright (c) 2025 InstaChord Corp.
 
 // KANPLAY_SAMPLER ビルド時は main/sampler/sampler_app.cpp がエントリポイントとなる
-#if !defined (KANPLAY_SAMPLER)
+// KANPLAY_LIVEMACHINE ビルド時は main/livemachine/lm_app.cpp がエントリポイントとなる
+#if !defined (KANPLAY_SAMPLER) && !defined (KANPLAY_LIVEMACHINE)
 
 #include <M5Unified.h>
 
@@ -187,4 +188,4 @@ extern "C" void app_main(void)
 }
 #endif
 
-#endif // !defined (KANPLAY_SAMPLER)
+#endif // !defined (KANPLAY_SAMPLER) && !defined (KANPLAY_LIVEMACHINE)

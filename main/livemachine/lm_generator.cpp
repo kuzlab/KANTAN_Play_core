@@ -1,0 +1,466 @@
+// SPDX-License-Identifier: MIT
+#if defined(KANPLAY_LIVEMACHINE) || defined(LM_HOST_TEST)
+
+#include "lm_generator.hpp"
+
+#include <math.h>
+
+namespace lm {
+
+// GM drum notes
+enum : int8_t {
+  KICK = 36, RIM = 37, SNARE = 38, CLAP = 39, CLOSED_HH = 42, PEDAL_HH = 44,
+  OPEN_HH = 46, CRASH = 49, RIDE = 51, TAMBOURINE = 54, COWBELL = 56,
+  HI_BONGO = 60, LO_BONGO = 61, MUTE_CONGA = 62, OPEN_CONGA = 63, LO_CONGA = 64,
+  LO_TOM = 45, MID_TOM = 47, HI_TOM = 50, FLOOR_TOM = 41, SHAKER = 70, CLAVES = 75,
+};
+
+static inline uint8_t prob8(float p) { return (uint8_t)clampv((int)(p * 255.0f + 0.5f), 1, 255); }
+static inline uint8_t vel8(float v) { return (uint8_t)clampv((int)(v + 0.5f), 1, 127); }
+
+static int popcount16(uint16_t v) { int n = 0; while (v) { n += v & 1; v >>= 1; } return n; }
+
+uint32_t makeSeed(const Features& f, int slot, const MicFeatures* mic)
+{
+  uint32_t h = hashMix(f.hash(), (uint32_t)slot * 2654435761u);
+  if (mic && mic->valid) { h = hashMix(h, mic->hash()); }
+  return h ? h : 1;
+}
+
+void applyStyleProgram(Clip& c, int styleIndex)
+{
+  const Style& st = style(styleIndex);
+  if (c.isDrum()) { c.program = st.drumKit; return; }
+  if (c.type == ClipType::Fx) {
+    c.program = st.fx[c.programSlot % st.nFx];
+  } else if (c.type == ClipType::Bass || c.type == ClipType::BassRiff) {
+    c.program = st.bass[c.programSlot % st.nBass];
+  } else {
+    c.program = st.upper[c.programSlot % st.nUpper];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Decides whether a candidate event is placed. `p` is the rule probability;
+// randomness widens it both ways (thinning and adding).
+static bool place(Rng& rng, float p, float randomness)
+{
+  float jitter = (rng.unit() - 0.5f) * 2.0f * randomness;
+  return rng.unit() < clampv(p + jitter, 0.0f, 1.0f);
+}
+
+struct StepMask {
+  uint32_t used[kSteps] = {};   // per step: bit = small id of instrument
+  bool test(int s, int id) const { return used[s] & (1u << id); }
+  void set(int s, int id) { used[s] |= (1u << id); }
+};
+
+// ------------------------------------------------------------------ drums
+static void genDrums(const Style& st, const Features& f, Rng& rng, Clip& c, bool percussionOnly)
+{
+  float meanH = f.meanHeight;
+  if (percussionOnly) { c.type = ClipType::Percussion; }
+  else if (meanH < 0.38f) { c.type = ClipType::DrumKick; }
+  else if (meanH > 0.62f) { c.type = ClipType::DrumHat; }
+  else { c.type = ClipType::DrumSnare; }
+
+  const bool useClap = rng.chance(0.35f);
+  const bool useRide = rng.chance(0.2f);
+  int8_t low, mid, high;
+  if (percussionOnly) {
+    if (rng.chance(0.5f)) { low = LO_CONGA; mid = MUTE_CONGA; high = OPEN_CONGA; }
+    else { low = FLOOR_TOM; mid = LO_TOM; high = HI_TOM; }
+  } else {
+    low = KICK; mid = useClap ? CLAP : SNARE; high = useRide ? RIDE : CLOSED_HH;
+  }
+  int8_t inst3[3] = { low, mid, high };
+
+  StepMask mask;
+  auto put = [&](int step, int band, float vel, float prob, int len = 1) {
+    if (mask.test(step, band)) { return; }
+    mask.set(step, band);
+    Event e;
+    e.step = (uint8_t)step; e.len = (uint8_t)len; e.vel = vel8(vel); e.prob = prob8(prob);
+    e.kind = PitchKind::Drum; e.value = inst3[band];
+    c.add(e);
+  };
+
+  const float densityBias = 0.8f + 0.4f * st.density;
+
+  // skeleton: kick on 1, snare on 2 and 4 (only for kick/snare clips)
+  if (c.type == ClipType::DrumKick || c.type == ClipType::DrumSnare) {
+    put(0, 0, 112, 1.0f);
+    put(4, 1, 105, 1.0f);
+    put(12, 1, 108, 1.0f);
+    if (c.type == ClipType::DrumKick && st.offbeat > 0.5f) {   // four on the floor
+      put(4, 0, 105, 1.0f); put(8, 0, 108, 1.0f); put(12, 0, 105, 1.0f);
+    }
+  }
+
+  // the drawing: one instrument per column from the column height
+  for (int s = 0; s < kSteps; ++s) {
+    float p = 0;
+    int band;
+    float vel;
+    if (f.occupied[s]) {
+      p = (0.45f + 0.55f * f.density[s]) * densityBias;
+      band = f.height[s] < 0.34f ? 0 : (f.height[s] < 0.67f ? 1 : 2);
+      vel = 60.0f + 60.0f * f.speed[s];
+    } else if (f.onsetBoost[s] > 0.05f) {
+      p = f.onsetBoost[s];
+      band = meanH < 0.34f ? 0 : (meanH < 0.67f ? 1 : 2);
+      vel = 70.0f + 40.0f * f.speed[s];
+    } else {
+      continue;
+    }
+    // metric weight: a continuous stroke fills every column, so the beat
+    // position decides what is likely for each instrument
+    float w;
+    if (band == 0) {        // kick
+      w = (s % 4 == 0) ? 1.0f : (s % 2 == 0 ? 0.6f : 0.3f + 0.4f * st.offbeat);
+    } else if (band == 1) { // snare / clap
+      w = (s == 4 || s == 12) ? 1.0f : (s % 2 == 0 ? 0.35f : 0.25f + 0.3f * st.offbeat);
+    } else {                // hats
+      w = (s % 2 == 0) ? 1.0f : 0.45f + 0.4f * st.offbeat;
+    }
+    if (percussionOnly) { w = 0.5f + 0.5f * w; }
+    p = p * w + f.onsetBoost[s];
+    if (!place(rng, p, st.randomness)) { continue; }
+    float playProb = f.density[s] >= 0.5f ? 1.0f : 0.55f + 0.45f * f.density[s];
+    // off-beat 16ths sound softer
+    if (s & 1) { vel *= 0.85f; }
+    put(s, band, vel, playProb);
+  }
+
+  // hat-main clips: keep an 8th (or 16th) bed
+  if (c.type == ClipType::DrumHat) {
+    bool sixteenth = f.jagged > 0.45f || f.fill > 0.8f;
+    for (int s = 0; s < kSteps; s += sixteenth ? 1 : 2) {
+      float accent = (s % 4 == 0) ? 85.0f : ((s % 2 == 0) ? 70.0f : 55.0f);
+      float p = (s % 2 == 0) ? 0.6f + 0.4f * f.fill : 0.4f + 0.4f * f.jagged;
+      if (place(rng, p, st.randomness)) { put(s, 2, accent, (s % 2 == 0) ? 1.0f : 0.6f); }
+    }
+  }
+
+  // jaggedness: ghost notes on off-beats next to drawn columns
+  float ghost = f.jagged * (0.3f + 0.7f * st.offbeat);
+  for (int s = 1; s < kSteps; s += 2) {
+    bool near = f.occupied[s - 1] || (s + 1 < kSteps && f.occupied[s + 1]);
+    if (!near) { continue; }
+    if (rng.chance(ghost * 0.6f)) {
+      int band = percussionOnly ? rng.range(3) : (c.type == ClipType::DrumHat ? 2 : 1);
+      put(s, band, 42.0f + rng.range(14), 0.5f);
+    }
+  }
+
+  // crash on the bar head for a strong, fast stroke at the very start
+  if (!percussionOnly && f.occupied[0] && f.speed[0] > 0.8f && f.height[0] > 0.8f) {
+    Event e; e.step = 0; e.len = 4; e.vel = 100; e.prob = 255; e.kind = PitchKind::Drum; e.value = CRASH;
+    c.add(e);
+  }
+}
+
+// ------------------------------------------------------------------- bass
+static void genBass(const Style& st, const Features& f, Rng& rng, Clip& c, bool riff)
+{
+  c.type = riff ? ClipType::BassRiff : ClipType::Bass;
+  c.baseNote = 36;
+  c.rangeLow = -3; c.rangeHigh = 10;
+
+  uint16_t hits = (uint16_t)(f.peaks | f.valleys | 1u);
+  if (popcount16(hits) < 3) {
+    // a flat or straight line: take the densest columns instead
+    for (int s = 0; s < kSteps; ++s) {
+      if (f.occupied[s] && f.density[s] >= 0.6f && (s % 2 == 0)) { hits |= (uint16_t)(1u << s); }
+    }
+  }
+  for (int s = 0; s < kSteps; ++s) {
+    if (!(hits & (1u << s)) && f.onsetBoost[s] > 0.05f && rng.chance(f.onsetBoost[s])) {
+      hits |= (uint16_t)(1u << s);
+    }
+  }
+  // off-beat push from jaggedness
+  float off = f.jagged * st.offbeat;
+  for (int s = 2; s < kSteps; s += 4) {
+    if (!(hits & (1u << s)) && rng.chance(off)) { hits |= (uint16_t)(1u << s); }
+  }
+  if (st.offbeat > 0.5f && f.jagged > 0.5f) {
+    for (int s = 3; s < kSteps; s += 8) { if (rng.chance(off * 0.5f)) { hits |= (uint16_t)(1u << s); } }
+  }
+
+  const int maxLen = f.straight > 0.7f ? 8 : 4;
+  for (int s = 0; s < kSteps; ++s) {
+    if (!(hits & (1u << s))) { continue; }
+    if (s != 0 && !place(rng, 0.85f + 0.15f * st.density, st.randomness)) { continue; }
+    int next = s + 1;
+    while (next < kSteps && !(hits & (1u << next))) { ++next; }
+    int len = clampv(next - s, 1, maxLen);
+
+    float h = f.occupied[s] ? f.height[s] : f.meanHeight;
+    Event e;
+    e.step = (uint8_t)s; e.len = (uint8_t)len;
+    e.vel = vel8(80.0f + 40.0f * f.speed[s] + ((s % 4 == 0) ? 6.0f : 0.0f));
+    e.prob = prob8((s == 0 || (f.valleys & (1u << s))) ? 1.0f : 0.7f + 0.3f * f.density[s]);
+    if (riff) {
+      int span = 3 + (int)(f.vspan * 7.0f);
+      e.kind = PitchKind::Scale;
+      e.value = (int8_t)(h * span);
+      e.octave = 1;
+      if (s % 4 == 0) { e.flags = EV_SNAP_CHORD; }
+    } else {
+      e.kind = PitchKind::Chord;
+      if (s == 0 || h < 0.45f) { e.value = 0; e.octave = 0; }       // root
+      else if (h < 0.75f) { e.value = 2; e.octave = 0; }             // fifth
+      else { e.value = 0; e.octave = 1; }                            // octave up
+    }
+    c.add(e);
+  }
+}
+
+// ------------------------------------------------------------------ upper
+enum class UpperKind { Pad, Arp, Lead, Comp, Fx };
+
+static UpperKind chooseUpper(const Features& f, Rng& rng)
+{
+  float score[5];
+  int npeaks = popcount16(f.peaks);
+  score[0] = f.straight * (1.0f - f.jagged);                                   // pad
+  score[1] = f.closed;                                                         // arp
+  score[2] = f.jagged;                                                         // lead
+  score[3] = npeaks >= 2 ? clampv(0.35f + 0.1f * npeaks, 0.0f, 0.9f) * (1.0f - 0.5f * f.straight) : 0.0f; // comp
+  score[4] = (f.points < 25 || f.fill <= 0.25f) ? 1.0f : 0.0f;                 // sparse -> fx
+  float best = -1; for (float s : score) { if (s > best) { best = s; } }
+  int cand[5]; int n = 0;
+  for (int i = 0; i < 5; ++i) { if (score[i] >= best - 0.08f) { cand[n++] = i; } }
+  return (UpperKind)cand[rng.range(n)];
+}
+
+static void genUpper(const Style& st, const Features& f, Rng& rng, Clip& c)
+{
+  UpperKind kind = chooseUpper(f, rng);
+  c.baseNote = 60;
+  c.rangeLow = -2; c.rangeHigh = 11;
+
+  switch (kind) {
+  case UpperKind::Pad: {
+    c.type = ClipType::Pad;
+    int inv = clampv((int)(f.meanHeight * 3.0f), 0, 2);
+    int voices = f.vspan > 0.5f ? 4 : 3;
+    float first = 0, second = 0;
+    for (int s = 0; s < 8; ++s) { first += f.density[s]; second += f.density[s + 8]; }
+    bool split = f.fill > 0.5f && second > first * 1.2f;
+    for (int half = 0; half < (split ? 2 : 1); ++half) {
+      for (int v = 0; v < voices; ++v) {
+        Event e;
+        e.step = (uint8_t)(half * 8); e.len = split ? 8 : 16;
+        e.vel = vel8(70.0f + 20.0f * f.speed[half * 8]);
+        e.prob = 255; e.kind = PitchKind::Chord; e.value = (int8_t)(inv + v); e.octave = -1;
+        c.add(e);
+      }
+    }
+    break;
+  }
+  case UpperKind::Arp: {
+    c.type = ClipType::Arp;
+    float avgDensity = 0; for (float d : f.density) { avgDensity += d; } avgDensity /= kSteps;
+    bool sixteenth = f.fill > 0.6f && avgDensity > 0.35f;
+    int top = f.vspan > 0.5f ? 6 : 3;     // chord tone indices 0..top, up and down
+    int seq[16]; int n = 0;
+    for (int i = 0; i <= top; ++i) { seq[n++] = i; }
+    for (int i = top - 1; i > 0; --i) { seq[n++] = i; }
+    int octave = f.meanHeight > 0.6f ? 0 : -1;
+    int k = 0;
+    for (int s = 0; s < kSteps; s += sixteenth ? 1 : 2) {
+      float p = f.occupied[s] ? 0.75f + 0.25f * f.density[s] : 0.55f;
+      p += f.onsetBoost[s];
+      int idx = seq[k++ % n];
+      if (!place(rng, p, st.randomness)) { continue; }
+      Event e;
+      e.step = (uint8_t)s; e.len = sixteenth ? 1 : 2;
+      e.vel = vel8(68.0f + 35.0f * f.speed[s] + ((s % 4 == 0) ? 10.0f : 0.0f));
+      e.prob = prob8(f.occupied[s] ? 1.0f : 0.7f);
+      e.kind = PitchKind::Chord; e.value = (int8_t)idx; e.octave = (int8_t)octave;
+      c.add(e);
+    }
+    break;
+  }
+  case UpperKind::Lead: {
+    c.type = ClipType::Lead;
+    int span = 4 + (int)(f.vspan * 10.0f);
+    int lo = (int)((f.meanHeight - 0.5f) * 6.0f) - span / 2;
+    c.rangeLow = (int8_t)(lo - 2); c.rangeHigh = (int8_t)(lo + span + 2);
+    int s = 0;
+    while (s < kSteps) {
+      if (!f.occupied[s] && !(f.onsetBoost[s] > 0.05f && rng.chance(f.onsetBoost[s]))) { ++s; continue; }
+      int next = s + 1;
+      while (next < kSteps && !f.occupied[next]) { ++next; }
+      // very dense drawings: thin to 8ths on weak positions
+      if (f.fill > 0.75f && (s & 1) && !place(rng, 0.5f, st.randomness)) { ++s; continue; }
+      Event e;
+      e.step = (uint8_t)s; e.len = (uint8_t)clampv(next - s, 1, 4);
+      float h = f.occupied[s] ? f.height[s] : f.meanHeight;
+      e.vel = vel8(70.0f + 50.0f * f.speed[s]);
+      e.prob = prob8((s % 4 == 0) ? 1.0f : 0.65f + 0.35f * f.density[s]);
+      e.kind = PitchKind::Scale;
+      e.value = (int8_t)(lo + (int)lroundf(h * span));
+      e.octave = 0;
+      if (s % 4 == 0) { e.flags = EV_SNAP_CHORD; }
+      c.add(e);
+      s = next;
+    }
+    break;
+  }
+  case UpperKind::Comp: {
+    c.type = ClipType::Comp;
+    uint16_t hits = f.peaks;
+    if (popcount16(hits) < 2) {
+      for (int s = 0; s < kSteps; ++s) { if (f.occupied[s] && f.density[s] > 0.7f) { hits |= (uint16_t)(1u << s); } }
+    }
+    for (int s = 2; s < kSteps; s += 4) {
+      if (rng.chance(st.offbeat * 0.5f)) { hits |= (uint16_t)(1u << s); }
+    }
+    int len = f.straight > 0.6f ? 2 : 1;
+    int inv = clampv((int)(f.meanHeight * 3.0f), 0, 2);
+    for (int s = 0; s < kSteps; ++s) {
+      if (!(hits & (1u << s))) { continue; }
+      if (!place(rng, 0.9f, st.randomness)) { continue; }
+      for (int v = 0; v < 3; ++v) {
+        Event e;
+        e.step = (uint8_t)s; e.len = (uint8_t)len;
+        e.vel = vel8(78.0f + 35.0f * f.speed[s]);
+        e.prob = prob8((f.peaks & (1u << s)) ? 1.0f : 0.7f);
+        e.kind = PitchKind::Chord; e.value = (int8_t)(inv + v); e.octave = 0;
+        c.add(e);
+      }
+    }
+    break;
+  }
+  case UpperKind::Fx: {
+    c.type = ClipType::Fx;
+    int shots = rng.chance(0.5f) ? 1 : 2;
+    int placed = 0;
+    // highest peaks first, otherwise the first drawn columns
+    for (int pass = 0; pass < 2 && placed < shots; ++pass) {
+      for (int s = 0; s < kSteps && placed < shots; ++s) {
+        bool ok = pass == 0 ? (f.peaks & (1u << s)) != 0 : f.occupied[s];
+        if (!ok) { continue; }
+        bool dup = false;
+        for (int i = 0; i < c.count; ++i) { if (c.ev[i].step == s) { dup = true; } }
+        if (dup) { continue; }
+        Event e;
+        e.step = (uint8_t)s; e.len = 6; e.vel = vel8(85.0f + 30.0f * f.speed[s]);
+        e.prob = 255; e.kind = PitchKind::Chord; e.value = 0; e.octave = f.occupied[s] && f.height[s] > 0.6f ? 1 : 0;
+        c.add(e);
+        ++placed;
+      }
+    }
+    if (placed == 0) {
+      Event e; e.step = 0; e.len = 8; e.vel = 90; e.prob = 255; e.kind = PitchKind::Chord;
+      c.add(e);
+    }
+    c.programSlot = (uint8_t)rng.range(st.nFx);
+    break;
+  }
+  }
+}
+
+// ---------------------------------------------------------------------------
+bool generateClip(int slot, int styleIndex, const Features& f, uint32_t seed, Clip& out)
+{
+  out = Clip();
+  if (!f.valid) { return false; }
+  const Style& st = style(styleIndex);
+  Rng rng(seed);
+  out.seed = seed;
+  out.channel = slotChannel(slot);
+  out.programSlot = (uint8_t)rng.range(kMaxPrograms);
+
+  const bool breakRole = rng.chance(st.roleBreak);
+  switch (slotRow(slot)) {
+  case Row::Rhythm:
+    out.channel = kDrumChannel;
+    genDrums(st, f, rng, out, breakRole);
+    break;
+  case Row::Bass:
+    out.programSlot = (uint8_t)rng.range(st.nBass);
+    genBass(st, f, rng, out, breakRole);
+    break;
+  case Row::Upper:
+    if (breakRole) {
+      out.channel = kDrumChannel;     // percussion on the drum channel
+      genDrums(st, f, rng, out, true);
+    } else {
+      out.programSlot = (uint8_t)rng.range(st.nUpper);
+      genUpper(st, f, rng, out);
+    }
+    break;
+  }
+  if (out.count == 0) {
+    // never hand back a silent clip: fall back to one note on the downbeat
+    Event e; e.step = 0; e.len = 4; e.vel = 96;
+    if (out.isDrum()) { e.kind = PitchKind::Drum; e.value = KICK; }
+    else { e.kind = PitchKind::Chord; e.value = 0; }
+    out.add(e);
+    if (out.type == ClipType::Empty) { out.type = out.isDrum() ? ClipType::DrumKick : ClipType::Pad; }
+  }
+  applyStyleProgram(out, styleIndex);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+void makeDefaultClip(int slot, int styleIndex, Clip& c)
+{
+  c = Clip();
+  c.channel = slotChannel(slot);
+  auto drum = [&](int step, int note, int vel, float prob = 1.0f) {
+    Event e; e.step = (uint8_t)step; e.vel = (uint8_t)vel; e.prob = prob8(prob);
+    e.kind = PitchKind::Drum; e.value = (int8_t)note; c.add(e);
+  };
+  auto chord = [&](int step, int len, int idx, int oct, int vel, float prob = 1.0f) {
+    Event e; e.step = (uint8_t)step; e.len = (uint8_t)len; e.vel = (uint8_t)vel; e.prob = prob8(prob);
+    e.kind = PitchKind::Chord; e.value = (int8_t)idx; e.octave = (int8_t)oct; c.add(e);
+  };
+
+  switch (slot) {
+  case 0:   // kick + snare
+    c.type = ClipType::DrumKick;
+    drum(0, KICK, 112); drum(6, KICK, 90, 0.6f); drum(8, KICK, 105); drum(10, KICK, 80, 0.4f);
+    drum(4, SNARE, 105); drum(12, SNARE, 108); drum(15, SNARE, 45, 0.4f);
+    break;
+  case 1:   // hats
+    c.type = ClipType::DrumHat;
+    for (int s = 0; s < kSteps; s += 2) { drum(s, CLOSED_HH, (s % 4 == 0) ? 85 : 68); }
+    drum(7, CLOSED_HH, 45, 0.5f); drum(14, OPEN_HH, 70, 0.7f);
+    break;
+  case 2:   // percussion
+    c.type = ClipType::Percussion;
+    drum(0, LO_CONGA, 90); drum(3, MUTE_CONGA, 70); drum(6, OPEN_CONGA, 85);
+    drum(10, MUTE_CONGA, 70, 0.7f); drum(12, LO_CONGA, 90); drum(14, OPEN_CONGA, 75, 0.6f);
+    for (int s = 0; s < kSteps; s += 2) { drum(s + 1, SHAKER, 50, 0.8f); }
+    break;
+  case 5:   // root bass
+    c.type = ClipType::Bass; c.baseNote = 36; c.rangeLow = -3; c.rangeHigh = 10;
+    chord(0, 3, 0, 0, 110); chord(3, 3, 0, 0, 90); chord(6, 2, 2, 0, 95, 0.8f);
+    chord(8, 3, 0, 0, 105); chord(11, 3, 0, 1, 90, 0.7f); chord(14, 2, 2, 0, 90, 0.8f);
+    break;
+  case 10:  // pad
+    c.type = ClipType::Pad; c.baseNote = 60; c.programSlot = 1;
+    for (int v = 0; v < 3; ++v) { chord(0, 16, v + 1, -1, 72); }
+    break;
+  case 11:  // arpeggio
+    c.type = ClipType::Arp; c.baseNote = 60; c.programSlot = 0;
+    {
+      static constexpr int8_t pat[8] = { 0, 1, 2, 3, 4, 3, 2, 1 };
+      for (int s = 0; s < kSteps; s += 2) { chord(s, 2, pat[s / 2], 0, (s % 4 == 0) ? 92 : 75, (s % 4 == 0) ? 1.0f : 0.8f); }
+    }
+    break;
+  default:
+    c.clear();
+    return;
+  }
+  applyStyleProgram(c, styleIndex);
+}
+
+} // namespace lm
+
+#endif

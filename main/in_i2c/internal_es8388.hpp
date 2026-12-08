@@ -11,6 +11,9 @@ namespace kanplay_ns {
 class internal_es8388_t {
   uint8_t _out_volume = 0xFF;
   uint8_t _in_volume = 0xFF;
+#if defined (KANPLAY_LIVEMACHINE)
+  bool _split_input = false;   // L: INPUT1 (SAM2695), R: INPUT2 (TRRS mic)
+#endif
 public:
   void init(void);
   void mute(void);

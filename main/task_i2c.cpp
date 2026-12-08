@@ -125,7 +125,7 @@ TODO:CoreS3でのSDカード挿抜状態判定を追加する
         if (M5.Touch.getCount()) {
           auto td = M5.Touch.getDetail();
           system_registry->internal_input.setTouchValue(td.x, td.y, td.isPressed());
-#if !defined (KANPLAY_SAMPLER)
+#if !defined (KANPLAY_SAMPLER) && !defined (KANPLAY_LIVEMACHINE)
           gui.procTouchControl(td);
 #endif
         }

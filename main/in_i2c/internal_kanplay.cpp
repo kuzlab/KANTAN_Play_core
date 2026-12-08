@@ -319,7 +319,7 @@ if (debuging_lv) {
         system_registry->internal_input.setButtonBitmask(button_bitmap);
       }
       // エンコーダ３は上下方向を逆転させておく
-#if !defined(KANPLAY_SAMPLER)
+#if !defined(KANPLAY_SAMPLER) && !defined(KANPLAY_LIVEMACHINE)
       static constexpr const uint32_t enc_mask_table[3][2] = {
         { def::button_bitmask::ENC1_DOWN, def::button_bitmask::ENC1_UP },
         { def::button_bitmask::ENC2_DOWN, def::button_bitmask::ENC2_UP },
@@ -334,7 +334,7 @@ if (debuging_lv) {
         if (diff) {
           prev_enc[enc] = encoder[enc];
           system_registry->internal_input.setEncValue(enc, encoder[enc]);
-#if !defined(KANPLAY_SAMPLER)
+#if !defined(KANPLAY_SAMPLER) && !defined(KANPLAY_LIVEMACHINE)
           // KANTAN Playのコマンドマッピングは回転を疑似ボタン連打として扱う。
           // SamplerはEncValueの実カウント差分を直接使うため、この履歴を
           // 生成するとUIが1ステップずつ遅れて追従する原因になる。
