@@ -55,8 +55,9 @@ static constexpr uint32_t kShiftTempo = bb::SIDE_1;   // サイドボタンA
 static constexpr uint32_t kShiftProg  = bb::SIDE_2;   // サイドボタンB
 
 static constexpr int kEncVolume = 0;   // upper dial
-static constexpr int kEncMic    = 1;   // lower dial
+static constexpr int kEncRandom = 1;   // lower dial (with side button A: mic mix)
 static constexpr int kEncJog    = 2;   // jog dial (reversed direction)
+static constexpr uint32_t kShiftMic = bb::SIDE_1;   // サイドボタンA + lower dial
 
 // LED colours are 0xBBGGRR
 static constexpr uint32_t kRowLed[3] = { 0x0000FF, 0xFF2000, 0x00D0FF };   // red, blue, yellow
@@ -139,6 +140,7 @@ struct UiState {
   int  transpose = 0;
   int  micMix = 0;          // 0..100 %
   int  volume = kDefaultVolume;
+  int  randomness = 0;      // 0..100 %
 
   uint32_t prevButtons = 0;
   uint32_t pressMs[lm::kSlots] = {};
@@ -168,6 +170,8 @@ struct UiState {
   int      ledRefreshIndex = 0;
   uint32_t lastMeterMs = 0;
   bool     meterShown = false;
+  uint32_t volBarUntil = 0;
+  bool     volBarShown = false;
 };
 static UiState ui;
 
@@ -175,6 +179,13 @@ static UiState ui;
 static M5Canvas pie(&M5.Display);
 static uint32_t lastPieMs = 0;
 static int lastPieKey = -1;
+// randomness pie (top right)
+static M5Canvas rpie(&M5.Display);
+static int lastRandKey = -1;
+static uint32_t lastRandMs = 0;
+
+// something was drawn over the pies: redraw them
+static void invalidatePies() { lastPieKey = -1; lastRandKey = -1; }
 
 static void post(lm::Cmd type, int slot = -1, int value = 0, lm::Clip* clip = nullptr)
 {
@@ -183,7 +194,7 @@ static void post(lm::Cmd type, int slot = -1, int value = 0, lm::Clip* clip = nu
   if (!engine.post(c) && clip) { delete clip; }
 }
 
-static uint16_t strokeColor(int slot, int dim = 0)
+static uint32_t strokeColor(int slot, int dim = 0)
 {
   static constexpr uint8_t rgb[3][3] = { { 255, 70, 70 }, { 80, 140, 255 }, { 255, 215, 40 } };
   const uint8_t* c = rgb[(int)lm::slotRow(slot)];
@@ -193,7 +204,7 @@ static uint16_t strokeColor(int slot, int dim = 0)
 static void redrawStrokes(int dim = 0)
 {
   const lm::Drawing& d = ui.drawing;
-  uint16_t col = strokeColor(ui.selected, dim);
+  uint32_t col = strokeColor(ui.selected, dim);
   for (int s = 0; s < d.nstrokes; ++s) {
     int b = d.strokeStart[s];
     int e = (s + 1 < d.nstrokes) ? d.strokeStart[s + 1] : d.npts;
@@ -202,10 +213,14 @@ static void redrawStrokes(int dim = 0)
       M5.Display.drawWideLine(d.pts[i - 1].x, d.pts[i - 1].y, d.pts[i].x, d.pts[i].y, 2.5f, col);
     }
   }
+  invalidatePies();
 }
 
-// The display is portrait (240 x 320); the overlay sits in the top right.
-static constexpr int kOverlayX = 60, kOverlayW = lm::kCanvasW - kOverlayX, kOverlayH = 54;
+// The display is portrait (240 x 320). The overlay sits at the top, between
+// the countdown pie (top left) and the randomness pie (top right).
+static constexpr int kPieSize = 30;
+static constexpr int kOverlayX = kPieSize + 2, kOverlayW = lm::kCanvasW - 2 * kOverlayX, kOverlayH = 54;
+static constexpr int kOverlayTextX = kOverlayX + kOverlayW - 2;
 
 static void showOverlay(const char* l1, const char* l2 = nullptr, const char* l3 = nullptr)
 {
@@ -215,7 +230,7 @@ static void showOverlay(const char* l1, const char* l2 = nullptr, const char* l3
   M5.Display.setTextDatum(top_right);
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
   const char* lines[3] = { l1, l2, l3 };
-  for (int i = 0; i < 3; ++i) { if (lines[i]) { M5.Display.drawString(lines[i], lm::kCanvasW - 4, 2 + i * 17); } }
+  for (int i = 0; i < 3; ++i) { if (lines[i]) { M5.Display.drawString(lines[i], kOverlayTextX, 2 + i * 17); } }
   ui.overlayUntil = millis() + kOverlayMs;
   ui.overlayShown = true;
 }
@@ -236,10 +251,11 @@ static void clearCanvas()
   redrawStrokes(1); delay(45);
   redrawStrokes(2); delay(45);
   M5.Display.fillScreen(TFT_BLACK);
-  lastPieKey = -1;           // the pie was cleared too
+  invalidatePies();          // the pies were cleared too
   ui.drawing.clear();
   ui.overlayShown = false;
   ui.meterShown = false;
+  ui.volBarShown = false;
 }
 
 // ------------------------------------------------------------ persistence
@@ -280,6 +296,7 @@ static void loadStore()
     ui.prog      = lm::clampv(getU8("prog", 0), 0, lm::style(ui.style).nProgs - 1);
     ui.transpose = lm::clampv(getI8("tr", 0), -5, 6);
     ui.volume    = lm::clampv(getU8("vol", kDefaultVolume), 0, 100);
+    ui.randomness = lm::clampv(getU8("rnd", 0), 0, 100);
   } else {
     ui.style = kDefaultStyle;
     ui.bpm = lm::style(ui.style).bpm;
@@ -303,6 +320,7 @@ static void saveStore(uint32_t now)
     nvs_set_u8(nvs, "prog", (uint8_t)ui.prog);
     nvs_set_i8(nvs, "tr", (int8_t)ui.transpose);
     nvs_set_u8(nvs, "vol", (uint8_t)ui.volume);
+    nvs_set_u8(nvs, "rnd", (uint8_t)ui.randomness);
   }
   nvs_commit(nvs);
   ui.recipeDirty = 0;
@@ -429,6 +447,28 @@ static void handleButtons(uint32_t now)
   engine.setLever(amount);
 }
 
+// Volume bar along the bottom edge, shown while the volume dial turns and
+// for a second after it stops (it covers the mic meter meanwhile).
+static constexpr int kVolBarH = 14, kVolBarY = lm::kCanvasH - kVolBarH;
+static constexpr uint32_t kVolBarMs = 1000;
+
+static void drawVolumeBar()
+{
+  const int x0 = 52, w = lm::kCanvasW - x0 - 6;
+  M5.Display.fillRect(0, kVolBarY, lm::kCanvasW, kVolBarH, TFT_BLACK);
+  M5.Display.setFont(&fonts::Font0);
+  M5.Display.setTextSize(1);
+  M5.Display.setTextDatum(middle_left);
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  char s[12]; snprintf(s, sizeof(s), "VOL %d", ui.volume);
+  M5.Display.drawString(s, 4, kVolBarY + kVolBarH / 2);
+  M5.Display.drawRect(x0, kVolBarY + 3, w, kVolBarH - 6, M5.Display.color888(110, 110, 110));
+  const int fw = (w - 2) * ui.volume / 100;
+  if (fw > 0) { M5.Display.fillRect(x0 + 1, kVolBarY + 4, fw, kVolBarH - 8, M5.Display.color888(255, 255, 255)); }
+  ui.volBarShown = true;
+  ui.volBarUntil = millis() + kVolBarMs;
+}
+
 static void handleEncoders()
 {
   int8_t delta[3] = {};
@@ -444,12 +484,19 @@ static void handleEncoders()
     ui.volume = lm::clampv(ui.volume + delta[kEncVolume] * 5, 0, 100);
     kp::system_registry->user_setting.setMasterVolume(ui.volume);
     markSettingsDirty();
-    char s[16]; snprintf(s, sizeof(s), "VOL %d", ui.volume);
+    drawVolumeBar();
+  }
+  const bool micShift = (kp::system_registry->internal_input.getButtonBitmask() & kShiftMic) != 0;
+  if (delta[kEncRandom] && !micShift) {
+    ui.randomness = lm::clampv(ui.randomness + delta[kEncRandom] * 5, 0, 100);
+    engine.setRandomness(ui.randomness);
+    markSettingsDirty();
+    char s[20]; snprintf(s, sizeof(s), "RANDOM %d%%", ui.randomness);
     showOverlay(s);
   }
-  if (delta[kEncMic]) {
+  if (delta[kEncRandom] && micShift) {
     int before = ui.micMix;
-    ui.micMix = lm::clampv(ui.micMix + delta[kEncMic] * 5, 0, 100);
+    ui.micMix = lm::clampv(ui.micMix + delta[kEncRandom] * 5, 0, 100);
     if ((before > 0) != (ui.micMix > 0)) {
       // 0 % stops the capture and the analysis
       task_i2c.requestExternalInputEnabled(ui.micMix > 0);
@@ -483,7 +530,7 @@ static void handleTouch(uint32_t now)
   if (!down) { ui.touching = false; return; }
   int x = in.getTouchX(), y = in.getTouchY();
   if (x < 0 || y < 0 || x >= lm::kCanvasW || y >= lm::kCanvasH) { return; }
-  uint16_t col = strokeColor(ui.selected);
+  uint32_t col = strokeColor(ui.selected);
   if (!ui.touching || abs(x - ui.lastX) + abs(y - ui.lastY) > 80) {
     ui.touching = true;
     ui.drawing.beginStroke();
@@ -587,7 +634,7 @@ static constexpr int kMeterX = 44, kMeterW = 80;
 // bright while something is queued for that bar head and dim otherwise.
 // The thin outer ring does the same for the chord progression (key and
 // progression changes wait for its end).
-static constexpr int kPieSize = 30, kPieR = 10, kRingR0 = 12, kRingR1 = 14;
+static constexpr int kPieR = 10, kRingR0 = 12, kRingR1 = 14;
 
 static void updatePie(uint32_t now)
 {
@@ -610,8 +657,8 @@ static void updatePie(uint32_t now)
   lastPieKey = key;
 
   const int c = kPieSize / 2;
-  const uint16_t barCol  = barPending  ? M5.Display.color888(255, 255, 255) : M5.Display.color888(90, 90, 90);
-  const uint16_t progCol = progPending ? M5.Display.color888(255, 190, 40)  : M5.Display.color888(60, 60, 60);
+  const uint32_t barCol  = barPending  ? M5.Display.color888(255, 255, 255) : M5.Display.color888(90, 90, 90);
+  const uint32_t progCol = progPending ? M5.Display.color888(255, 190, 40)  : M5.Display.color888(60, 60, 60);
   pie.fillSprite(TFT_BLACK);
   pie.drawCircle(c, c, kPieR, M5.Display.color888(50, 50, 50));
   if (run) {
@@ -624,6 +671,28 @@ static void updatePie(uint32_t now)
   pie.pushSprite(0, 0);
 }
 
+// Randomness pie, top right: the wedge grows clockwise from 12 o'clock with
+// the randomness knob, an empty circle at 0.
+static void updateRandPie(uint32_t now)
+{
+  // redraw when the value changes, and every second in case a stroke covered it
+  if (ui.randomness == lastRandKey && now - lastRandMs < 1000) { return; }
+  lastRandKey = ui.randomness;
+  lastRandMs = now;
+  if (!rpie.getBuffer()) {
+    rpie.setColorDepth(16);
+    if (!rpie.createSprite(kPieSize, kPieSize)) { return; }
+  }
+  const int c = kPieSize / 2;
+  const uint32_t col = M5.Display.color888(60, 230, 200);
+  rpie.fillSprite(TFT_BLACK);
+  rpie.drawCircle(c, c, kRingR1, M5.Display.color888(70, 70, 70));
+  if (ui.randomness > 0) {
+    rpie.fillArc(c, c, 0, kRingR1 - 1, -90.0f, -90.0f + 3.6f * ui.randomness, col);
+  }
+  rpie.pushSprite(lm::kCanvasW - kPieSize, 0);
+}
+
 static void updateScreen(uint32_t now)
 {
   if (ui.overlayShown && (int32_t)(now - ui.overlayUntil) >= 0) {
@@ -631,7 +700,15 @@ static void updateScreen(uint32_t now)
     M5.Display.fillRect(kOverlayX, 0, kOverlayW, kOverlayH, TFT_BLACK);
     redrawStrokes();
   }
-  if (ui.micMix > 0 && now - ui.lastMeterMs >= 50) {
+  if (ui.volBarShown && (int32_t)(now - ui.volBarUntil) >= 0) {
+    ui.volBarShown = false;
+    ui.meterShown = false;     // the mic meter comes back with its label
+    M5.Display.fillRect(0, kVolBarY, lm::kCanvasW, kVolBarH, TFT_BLACK);
+    redrawStrokes();
+  }
+  if (ui.volBarShown) {
+    // the volume bar covers the bottom edge
+  } else if (ui.micMix > 0 && now - ui.lastMeterMs >= 50) {
     ui.lastMeterMs = now;
     // mic input level, shown only while the mic is mixed in
     int w = (int)(mic.level() * kMeterW);
@@ -664,6 +741,7 @@ static void ui_func(void*)
     updateLeds(now);
     updateScreen(now);
     updatePie(now);
+    updateRandPie(now);
     saveStore(now);
     lm::Clip* old;
     while (engine.takeFreed(old)) { delete old; }
@@ -694,6 +772,67 @@ static void power_on_base(void)
     M5.In_I2C.writeRegister8(aw9523_i2c_addr, port0_reg, bus_en_on, 400000);
     m5gfx::delayMicroseconds(i);
   }
+}
+
+// Boot title: "KANTAN Play / 4 loop" falls slowly from the top, stops in
+// the middle with a coin sound, and goes away.
+static void bootTitle()
+{
+  static constexpr const char* kLine1 = "KANTAN Play";
+  static constexpr const char* kLine2 = "4 loop";
+  static constexpr uint8_t kCoinCh = 15;   // not used by any slot
+  const lgfx::IFont* f1 = &fonts::FreeSansBold18pt7b;
+  const lgfx::IFont* f2 = &fonts::FreeSansBold12pt7b;
+  M5.Display.setTextSize(1);
+  M5.Display.setFont(f1);
+  if (M5.Display.textWidth(kLine1) > lm::kCanvasW - 12) { f1 = f2; M5.Display.setFont(f1); }
+  const int w1 = M5.Display.textWidth(kLine1), h1 = M5.Display.fontHeight();
+  M5.Display.setFont(f2);
+  const int h2 = M5.Display.fontHeight();
+  const int gap = 4, contentH = h1 + gap + h2;
+  // black rows above the text wipe the trail of the previous frame
+  const int margin = 16;
+
+  M5Canvas t(&M5.Display);
+  t.setColorDepth(16);
+  if (!t.createSprite(lm::kCanvasW, contentH + margin)) { return; }
+  t.fillSprite(TFT_BLACK);
+  t.setTextSize(1);
+  t.setFont(f1); t.setTextDatum(top_center); t.setTextColor(TFT_WHITE);
+  t.drawString(kLine1, lm::kCanvasW / 2, margin);
+  t.setFont(f2); t.setTextDatum(top_right); t.setTextColor(M5.Display.color888(255, 200, 40));
+  t.drawString(kLine2, lm::kCanvasW / 2 + w1 / 2, margin + h1 + gap);
+
+  M5.Display.fillScreen(TFT_BLACK);
+  const int yStart = -(contentH + margin);
+  const int yEnd = (lm::kCanvasH - contentH) / 2 - margin;
+  const uint32_t fallMs = 1800;
+  const uint32_t t0 = millis();
+  for (;;) {
+    uint32_t e = millis() - t0;
+    float a = e >= fallMs ? 1.0f : (float)e / fallMs;
+    float k = 1.0f - (1.0f - a) * (1.0f - a) * (1.0f - a);   // slows down into the stop
+    t.pushSprite(0, yStart + (int)((yEnd - yStart) * k));
+    if (e >= fallMs) { break; }
+    delay(12);
+  }
+
+  // coin: two quick square-wave notes
+  sink.patient = true;
+  sink.send(0xB0 | kCoinCh, 121, 0);
+  sink.send(0xB0 | kCoinCh, 7, 110);
+  sink.send(0xB0 | kCoinCh, 91, 30);
+  sink.send(0xC0 | kCoinCh, 80, 0);
+  sink.send(0x90 | kCoinCh, 84, 110);
+  delay(80);
+  sink.send(0x90 | kCoinCh, 84, 0);
+  sink.send(0x90 | kCoinCh, 91, 110);
+  delay(500);
+  sink.send(0x90 | kCoinCh, 91, 0);
+  sink.patient = false;
+  delay(250);
+  t.deleteSprite();
+  M5.Display.fillScreen(TFT_BLACK);
 }
 
 static void init(void)
@@ -741,10 +880,13 @@ static void init(void)
   // saved recipes and settings (built-in recipes for slots never generated)
   loadStore();
   kp::system_registry->user_setting.setMasterVolume(ui.volume);
+  initLeds();
+  bootTitle();
 
   // engine + a clip in every slot (not playing until a button is pressed)
   sink.patient = true;
   engine.init(&sink, ui.style);
+  engine.setRandomness(ui.randomness);
   if (ui.bpm != lm::style(ui.style).bpm) { post(lm::Cmd::SetTempo, -1, ui.bpm); }
   if (ui.prog != 0) { post(lm::Cmd::SetProg, -1, ui.prog); }
   if (ui.transpose != 0) { post(lm::Cmd::SetTranspose, -1, ui.transpose); }

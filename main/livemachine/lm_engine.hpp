@@ -64,13 +64,17 @@ private:
 
 class Engine {
 public:
-  static constexpr int kMaxNotesPerStep = 12;
+  static constexpr int kMaxNotesPerStep = 16;
   static constexpr int kMaxActiveNotes = 64;
 
   // ---------------------------------------------------------- UI thread
   bool post(const Command& c) { return _cmds.push(c); }
   bool takeFreed(Clip*& c) { return _freed.pop(c); }
   void setLever(float v) { _lever.store((int)(clampv(v, -1.0f, 1.0f) * 1000.0f), std::memory_order_relaxed); }
+  // 0: every clip repeats exactly. Higher: passing tones, fills, octave
+  // shifts, sus4 / seventh chords and re-rolled probabilities, capped so
+  // that 100 is still clearly the same clips.
+  void setRandomness(int percent) { _random.store(clampv(percent, 0, 100), std::memory_order_relaxed); }
 
   // snapshot for LEDs / display
   bool     running() const     { return _running.load(std::memory_order_relaxed); }
@@ -107,6 +111,10 @@ private:
   void stepEvents(int step);
   void soloStep(int step);
   void leverExtras(int step, int& budget);
+  void randomFill(int step, int& budget);
+  int  playingDrumSlot() const;
+  void updateSwing();
+  void updateTickLen();
   void sendLeverCC(uint64_t nowUs);
   void noteOn(uint8_t ch, uint8_t note, uint8_t vel, uint32_t lenTicks, uint8_t slot);
   void noteOffSlot(int slot);
@@ -119,6 +127,7 @@ private:
   void publish();
   int  resolvePitch(const Clip& c, const Event& e) const;
   float lever() const { return _lever.load(std::memory_order_relaxed) / 1000.0f; }
+  float randomness() const { return _random.load(std::memory_order_relaxed) / 100.0f; }
 
   MidiSink* _sink = nullptr;
 
@@ -140,7 +149,14 @@ private:
   int   _transpose = 0;
   int   _pendingTranspose = 0x7F;
   Chord _chord;
-  int   _swingTicks = 0;
+  Chord _chordBase;           // the bar's chord after a sus4 resolves
+  bool  _susActive = false;
+  bool  _fillBar = false;     // randomness: a fill in the last beat of this bar
+  int   _fillKind = 0;
+  bool  _crashNext = false;   // crash on the bar head after a fill
+  bool  _crashArmed = true;   // lever crash, once per push
+  float _rit = 1.0f;          // tempo factor of the ritardando
+  int   _stepTick[kSteps] = {};
 
   bool     _run = false;
   uint32_t _abs = 0;          // absolute tick since start
@@ -168,6 +184,7 @@ private:
   uint64_t _nowUs = 0;
 
   std::atomic<int>      _lever{0};
+  std::atomic<int>      _random{0};
   std::atomic<bool>     _running{false};
   std::atomic<uint32_t> _playingMask{0};
   std::atomic<uint32_t> _pendingMask{0};

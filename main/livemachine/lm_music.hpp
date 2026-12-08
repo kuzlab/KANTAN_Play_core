@@ -40,6 +40,9 @@ struct Chord {
   // Nearest chord tone to `note` (ties go down).
   int snapToChord(int note) const;
   bool isChordPc(int pc) const;
+  // Next chord-scale note above (dir > 0) or below `note` (relative to the
+  // key tonic, i.e. before transposing).
+  int scaleNeighbor(int note, int dir) const;
 };
 
 static constexpr int kStyleCount = 4;
@@ -61,7 +64,14 @@ struct Style {
   uint8_t  nProgs;
   Progression progs[kMaxProgs];
   uint32_t ledColor;     // 0xBBGGRR for the style button
+  float    swing8;       // 0..0.7, delay of the off-beat 8th in steps (jazz swing)
+  float    ride;         // chance that a hat clip uses the ride cymbal
+  bool     jazzFeel;     // walking bass, ride pattern, hi-hat foot on 2 and 4
+  bool     rit;          // the lever pulled down also slows the tempo (ritardando)
 };
+
+// Tick offset of a 16th inside the beat (0-3) for the style's swing.
+int swingOffsetTicks(const Style& st, int stepInBeat);
 
 const Style& style(int index);
 

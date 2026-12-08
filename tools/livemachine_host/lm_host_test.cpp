@@ -10,6 +10,7 @@
 #include <math.h>
 #include <vector>
 #include <string>
+#include <algorithm>
 
 #include "../../main/livemachine/lm_core.hpp"
 #include "../../main/livemachine/lm_music.hpp"
@@ -353,9 +354,17 @@ static void testPerformance()
       on[ch][e.d1]++; ++noteOns;
       if (e.tick != lastTick) { perTick = 0; lastTick = e.tick; }
       if (++perTick > maxPerTick) maxPerTick = perTick;
-      uint32_t inStep = e.tick % kTicksPerStep;
-      const int sw = (int)(style(3).swing * kTicksPerStep);   // only pop (0) and dance are played
-      if (inStep != 0 && inStep != 12 && (int)inStep != sw && (int)inStep != 12 + sw) ++offGrid;
+      // jazz (1) and dance (3) are played: a note-on sits on one of their
+      // swung step positions, or 12 ticks after one (32nd rolls)
+      const int inBeat = (int)(e.tick % kPPQN);
+      bool ok = false;
+      for (int st : { 1, 3 }) {
+        for (int q = 0; q < 4; ++q) {
+          int pos = q * kTicksPerStep + swingOffsetTicks(style(st), q);
+          if (inBeat == pos || inBeat == (pos + 12) % kPPQN) ok = true;
+        }
+      }
+      if (!ok) ++offGrid;
     } else if ((type == 0x90 && e.d2 == 0) || type == 0x80) {
       if (on[ch][e.d1] > 0) on[ch][e.d1]--;
     }
@@ -404,6 +413,122 @@ static void testBreakAndFill()
   r.post(Cmd::Stop); r.run(1); r.reclaim();
 }
 
+// note-ons (tick in bar, channel, note) from sink index `from` on
+static std::vector<uint32_t> barNotes(const RecSink& sink, size_t from, size_t to)
+{
+  std::vector<uint32_t> v;
+  for (size_t i = from; i < to; ++i) {
+    auto& e = sink.ev[i];
+    if ((e.st & 0xF0) == 0x90 && e.d2 > 0) v.push_back(((e.tick % kTicksPerBar) << 16) | ((e.st & 0x0F) << 8) | e.d1);
+  }
+  return v;
+}
+
+static int countOns(const RecSink& sink, size_t from, int ch)
+{
+  int n = 0;
+  for (size_t i = from; i < sink.ev.size(); ++i) {
+    auto& e = sink.ev[i];
+    if ((e.st & 0xF0) == 0x90 && e.d2 > 0 && (ch < 0 || (e.st & 0x0F) == ch)) ++n;
+  }
+  return n;
+}
+
+static void testRandomness()
+{
+  printf("randomness knob\n");
+  Runner r; r.eng.init(&r.sink, 2);
+  for (int s : { 0, 1, 2, 5, 11, 13 }) { Clip* c = new Clip(); defaultClip(s, 2, *c); r.post(Cmd::ReplaceClip, s, 1, c); }
+  r.post(Cmd::SetProg, 0, 0);
+  r.post(Cmd::Start);
+  r.bars(1);
+  // at 0 every bar repeats exactly (same chord in a one-chord stretch is not
+  // needed: compare bars a whole progression apart)
+  size_t a = r.sink.ev.size(); r.bars(4);
+  size_t b = r.sink.ev.size(); r.bars(4);
+  size_t c = r.sink.ev.size();
+  CHECK(barNotes(r.sink, a, b) == barNotes(r.sink, b, c), "randomness 0 repeats the clips exactly");
+  const int base = (int)barNotes(r.sink, a, b).size();
+
+  r.eng.setRandomness(100);
+  int differ = 0, total = 0;
+  for (int k = 0; k < 4; ++k) {
+    size_t x = r.sink.ev.size(); r.bars(4);
+    auto v = barNotes(r.sink, x, r.sink.ev.size());
+    if (v != barNotes(r.sink, a, b)) ++differ;
+    total += (int)v.size();
+  }
+  printf("  4 bars: %d notes at 0, %d on average at 100\n", base, total / 4);
+  CHECK(differ >= 3, "randomness 100 varies the bars (%d of 4)", differ);
+  CHECK(total / 4 > base * 6 / 10 && total / 4 < base * 16 / 10, "randomness 100 stays close to the clips (%d vs %d)", total / 4, base);
+  r.post(Cmd::Stop); r.run(1); r.reclaim();
+}
+
+static void testLeverUp()
+{
+  printf("lever up\n");
+  Runner r; r.eng.init(&r.sink, 2);
+  for (int s : { 0, 6, 10, 11 }) { Clip* c = new Clip(); defaultClip(s, 2, *c); r.post(Cmd::ReplaceClip, s, 1, c); }
+  r.post(Cmd::Start);
+  r.bars(1);
+  size_t a0 = r.sink.ev.size(); r.bars(1);
+  size_t a1 = r.sink.ev.size();
+  const int bass0 = countOns(r.sink, a0, 6), pad0 = countOns(r.sink, a0, 0), lead0 = countOns(r.sink, a0, 1);
+  r.eng.setLever(0.8f);
+  r.bars(1);
+  size_t a = r.sink.ev.size(); r.bars(1);
+  const int bass1 = countOns(r.sink, a, 6), pad1 = countOns(r.sink, a, 0), lead1 = countOns(r.sink, a, 1);
+  int top0 = 0, top1 = 0;
+  for (size_t i = a0; i < r.sink.ev.size(); ++i) {
+    if (i >= a1 && i < a) continue;   // the bar where the lever went up
+    auto& e = r.sink.ev[i];
+    if ((e.st & 0xF0) == 0x90 && e.d2 > 0 && (e.st & 0x0F) == 1) { if (i < a1) top0 = std::max(top0, (int)e.d1); else top1 = std::max(top1, (int)e.d1); }
+  }
+  printf("  bass %d -> %d, pad %d -> %d, arp %d -> %d (top %d -> %d)\n", bass0, bass1, pad0, pad1, lead0, lead1, top0, top1);
+  CHECK(bass1 >= 8 && bass1 > bass0, "bass drives 8ths (%d -> %d)", bass0, bass1);
+  CHECK(pad1 > pad0, "more chord tones (%d -> %d)", pad0, pad1);
+  CHECK(lead1 > lead0 && top1 >= top0 + 12, "melody doubled an octave up (%d -> %d, top %d -> %d)", lead0, lead1, top0, top1);
+  r.post(Cmd::Stop); r.run(1); r.reclaim();
+}
+
+static void testJazz()
+{
+  printf("jazz\n");
+  Runner r; r.eng.init(&r.sink, 1);
+  CHECK(std::string(style(1).name) == "JAZZ", "style 2 is jazz");
+  for (int s : { 2, 5 }) { Clip* c = new Clip(); defaultClip(s, 1, *c); r.post(Cmd::ReplaceClip, s, 1, c); }
+  r.post(Cmd::Start);
+  r.bars(1);
+  size_t a = r.sink.ev.size(); r.bars(1);
+  bool swung = false, straight8 = false;
+  int bassOns = 0;
+  for (size_t i = a; i < r.sink.ev.size(); ++i) {
+    auto& e = r.sink.ev[i];
+    if ((e.st & 0xF0) != 0x90 || e.d2 == 0) continue;
+    int inBeat = (int)(e.tick % kPPQN);
+    if ((e.st & 0x0F) == 9 && inBeat == 2 * kTicksPerStep + swingOffsetTicks(style(1), 2)) swung = true;
+    if ((e.st & 0x0F) == 9 && inBeat == 2 * kTicksPerStep) straight8 = true;
+    if ((e.st & 0x0F) == 6 - 1) ++bassOns;
+  }
+  CHECK(swung && !straight8, "ride on the swung 8th");
+  CHECK(bassOns >= 4, "walking bass on every beat (%d)", bassOns);
+
+  const uint32_t q8 = r.eng.usPerTickQ8();
+  r.eng.setLever(-1.0f); r.bars(2);
+  const uint32_t slow = r.eng.usPerTickQ8();
+  r.eng.setLever(0.0f); r.bars(1);
+  printf("  tick %u -> %u (rit) -> %u (a tempo)\n", q8 >> 8, slow >> 8, r.eng.usPerTickQ8() >> 8);
+  CHECK(slow > q8 * 11 / 10, "lever down slows the tempo in jazz");
+  CHECK(r.eng.usPerTickQ8() == q8, "a tempo at the bar head after the lever lets go");
+  r.post(Cmd::Stop); r.run(1); r.reclaim();
+
+  Runner k; k.eng.init(&k.sink, 2);
+  const uint32_t rq = k.eng.usPerTickQ8();
+  k.post(Cmd::Start); k.eng.setLever(-1.0f); k.bars(2);
+  CHECK(k.eng.usPerTickQ8() == rq, "no rit in rock");
+  k.post(Cmd::Stop); k.run(1);
+}
+
 int main()
 {
   testTheory();
@@ -413,6 +538,9 @@ int main()
   testDefaults();
   testMic();
   testBreakAndFill();
+  testRandomness();
+  testLeverUp();
+  testJazz();
   testPerformance();
   printf(g_fail ? "\n%d check(s) FAILED\n" : "\nall checks passed\n", g_fail);
   return g_fail ? 1 : 0;

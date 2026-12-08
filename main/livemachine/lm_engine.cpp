@@ -6,9 +6,43 @@
 
 namespace lm {
 
-static constexpr float kBreakLevel = -0.85f;
-static constexpr float kFillLevel  = 0.85f;
-static constexpr float kHatLevel   = 0.4f;
+// Lever thresholds. The lever ramps from 0.5 to 1.0 over a bar while it is
+// held, so pushing it brings these in one after another.
+static constexpr float kBreakLevel        = -0.85f;
+static constexpr float kRitLevel          = -0.6f;
+static constexpr float kHatLevel          = 0.4f;    // 16th hats
+static constexpr float kDriveLevel        = 0.55f;   // bass drives 8ths on the root
+static constexpr float kGhostLevel        = 0.55f;   // ghost snares
+static constexpr float kChordAddLevel     = 0.6f;    // one more chord tone
+static constexpr float kOctaveDoubleLevel = 0.7f;    // melodies doubled an octave up
+static constexpr float kKickPushLevel     = 0.7f;    // kicks on the off-beat 8ths
+static constexpr float kCrashLevel        = 0.75f;   // a crash on the next bar head
+static constexpr float kFillLevel         = 0.85f;   // snare roll in the last beat
+static constexpr float kChordAdd2Level    = 0.85f;   // a second extra chord tone
+static constexpr float kOctaveShiftLevel  = 0.92f;   // melodies move up an octave
+
+static constexpr float kRitMin     = 0.75f;          // slowest tempo factor
+static constexpr float kRitPerTick = 0.2f / (2 * kTicksPerBar);   // -20 % in two bars
+static constexpr float kReroll     = 0.5f;           // share of events re-rolled at randomness 100
+
+// GM drums used by the engine itself
+enum : uint8_t { D_KICK = 36, D_SNARE = 38, D_CLOSED_HH = 42, D_LO_TOM = 45, D_MID_TOM = 47,
+                 D_HI_MID_TOM = 48, D_CRASH = 49, D_HI_TOM = 50, D_RIDE = 51, D_FLOOR_TOM = 41 };
+
+// A fixed number in [0,1) per clip and event: the same decision every bar.
+static inline float hashUnit(uint32_t a, uint32_t b)
+{
+  uint32_t h = hashMix(hashMix(a, b * 0x9E3779B1u), 0x85EBCA6Bu);
+  h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 12; h *= 0x297A2D39u; h ^= h >> 15;
+  return (h >> 8) * (1.0f / 16777216.0f);
+}
+
+static inline int foldNote(int n)
+{
+  while (n > 108) { n -= 12; }
+  while (n < 24) { n += 12; }
+  return n;
+}
 
 static inline bool isKickOrSnare(int note)
 {
@@ -22,17 +56,29 @@ void Engine::init(MidiSink* sink, int styleIndex)
   _style = clampv(styleIndex, 0, kStyleCount - 1);
   const Style& st = style(_style);
   _prog = &st.progs[0];
-  _chord = Chord::make(_prog->chords[0]);
-  _swingTicks = (int)(st.swing * kTicksPerStep);
+  _chord = _chordBase = Chord::make(_prog->chords[0]);
+  updateSwing();
   setTempo(st.bpm);
   setupChannels();
+}
+
+void Engine::updateSwing()
+{
+  const Style& st = style(_style);
+  for (int s = 0; s < kSteps; ++s) { _stepTick[s] = s * kTicksPerStep + swingOffsetTicks(st, s & 3); }
 }
 
 void Engine::setTempo(int bpm)
 {
   _bpm = clampv(bpm, kMinBpm, kMaxBpm);
-  // microseconds per tick in Q8
-  _usPerTickQ8 = (uint32_t)((60000000ull * 256ull) / ((uint64_t)_bpm * kPPQN));
+  updateTickLen();
+}
+
+void Engine::updateTickLen()
+{
+  // microseconds per tick in Q8, slowed down by the ritardando
+  const uint64_t perMin = (uint64_t)((float)_bpm * _rit * 256.0f);
+  _usPerTickQ8 = (uint32_t)((60000000ull * 256ull * 256ull) / (perMin * kPPQN));
 }
 
 void Engine::setupChannels()
@@ -117,6 +163,8 @@ void Engine::handle(const Command& c)
       noteOffAll();
       _solo.stop(); _soloSlot = -1; _soloPendingStart = -1; _soloPendingStop = false;
       _ndelayed = 0;
+      _fillBar = false; _crashNext = false;
+      if (_rit != 1.0f) { _rit = 1.0f; updateTickLen(); }
     }
     break;
   }
@@ -157,13 +205,16 @@ void Engine::tick()
 
   if (_tickInBar == 0) { barHead(); }
 
-  // which step fires on this tick (odd steps are delayed by the swing)
-  int t = (int)_tickInBar;
-  int step = -1;
-  if (t % kTicksPerStep == 0 && ((t / kTicksPerStep) & 1) == 0) { step = t / kTicksPerStep; }
-  else if (t >= _swingTicks && (t - _swingTicks) % kTicksPerStep == 0 && (((t - _swingTicks) / kTicksPerStep) & 1)) {
-    step = (t - _swingTicks) / kTicksPerStep;
+  // ritardando: the lever held down in a style that allows it
+  if (style(_style).rit && lever() <= kRitLevel && _rit > kRitMin && (_abs & 7) == 0) {
+    _rit = _rit - 8 * kRitPerTick < kRitMin ? kRitMin : _rit - 8 * kRitPerTick;
+    updateTickLen();
   }
+
+  // which step fires on this tick (the swing moves the off-beats)
+  const int t = (int)_tickInBar;
+  int step = -1;
+  for (int s = 0; s < kSteps; ++s) { if (_stepTick[s] == t) { step = s; break; } }
   if (step >= 0) {
     // solo start / stop happen on step boundaries
     if (_soloPendingStop) {
@@ -200,7 +251,8 @@ void Engine::applyStyle(int idx)
 {
   _style = idx;
   const Style& st = style(idx);
-  _swingTicks = (int)(st.swing * kTicksPerStep);
+  updateSwing();
+  if (!st.rit) { _rit = 1.0f; }
   setTempo(st.bpm);            // a manual tempo posted after the style is applied next
   for (int s = 0; s < kSlots; ++s) {
     if (_clip[s]) { applyStyleProgram(*_clip[s], idx); installPrograms(s); }
@@ -228,7 +280,32 @@ void Engine::barHead()
       _transpose = _pendingTranspose; _pendingTranspose = 0x7F;
     }
   }
-  _chord = Chord::make(_prog->chords[_progBar % _prog->length]);
+  // a tempo: back to the set tempo once the lever lets go
+  if (_rit != 1.0f && !(style(_style).rit && lever() <= kRitLevel)) { _rit = 1.0f; updateTickLen(); }
+
+  const ChordDef& def = _prog->chords[_progBar % _prog->length];
+  _chord = _chordBase = Chord::make(def);
+  _susActive = false;
+  const float rnd = randomness();
+  if (rnd > 0 && lever() > kBreakLevel) {
+    // randomness: read the chord as a seventh, or delay it with a sus4
+    // that resolves in the middle of the bar
+    const float u = _rng.unit();
+    ChordDef v = def;
+    if (u < 0.25f * rnd) {
+      if (v.quality == Quality::Maj) { v.quality = (v.root == 7) ? Quality::Dom7 : Quality::Maj7; }
+      else if (v.quality == Quality::Min) { v.quality = Quality::Min7; }
+      _chord = _chordBase = Chord::make(v);
+    } else if (u < 0.45f * rnd && (v.quality == Quality::Maj || v.quality == Quality::Dom7)) {
+      v.quality = Quality::Sus4;
+      _chord = Chord::make(v);
+      _susActive = true;
+    }
+  }
+  // randomness: a fill at the end of the progression, rarely elsewhere
+  const int plen = _prog->length;
+  _fillBar = rnd > 0 && _rng.chance(_progBar == plen - 1 ? 0.8f * rnd : 0.12f * rnd);
+  if (_fillBar) { _fillKind = _rng.range(3); }
 
   for (int s = 0; s < kSlots; ++s) {
     if (_pendingClip[s]) {
@@ -266,33 +343,48 @@ int Engine::resolvePitch(const Clip& c, const Event& e) const
     if (e.flags & EV_SNAP_CHORD) { n = _chord.snapToChord(n); }
     break;
   }
-  n += _transpose;
-  while (n > 108) { n -= 12; }
-  while (n < 24) { n += 12; }
-  return n;
+  return foldNote(n + _transpose);
 }
 
 void Engine::stepEvents(int step)
 {
   const float lv = lever();
+  const float rnd = randomness();
   const bool breakMode = lv <= kBreakLevel;
   int budget = kMaxNotesPerStep;
+
+  if (step == 8 && _susActive) { _chord = _chordBase; _susActive = false; }   // the sus4 resolves
+  const bool fillNow = _fillBar && step >= 12 && !breakMode && lv < kFillLevel;
+
+  if (step == 0 && _crashNext) {
+    _crashNext = false;
+    int d = playingDrumSlot();
+    if (d >= 0 && !breakMode) { noteOn(kDrumChannel, D_CRASH, 100, 4 * kTicksPerStep, (uint8_t)d); --budget; }
+  }
 
   // rhythm row first, then bass, then upper: the cap thins the upper row
   for (int s = 0; s < kSlots && budget > 0; ++s) {
     Clip* c = _clip[s];
     if (!c || !_playing[s] || s == _soloSlot) { continue; }
+    const bool melodic = !c->isDrum();
+    const bool bassRow = slotRow(s) == Row::Bass;
+    const bool line   = melodic && (c->type == ClipType::Lead || c->type == ClipType::Arp ||
+                                    c->type == ClipType::Fx || c->type == ClipType::BassRiff);
+    const bool chords = melodic && (c->type == ClipType::Pad || c->type == ClipType::Comp);
+    const bool drive  = melodic && bassRow && lv >= kDriveLevel && !breakMode;
 
     int firstStep = kSteps;
-    if (breakMode && !c->isDrum()) {
+    if (breakMode && melodic) {
       if (step != 0) { continue; }
       for (int i = 0; i < c->count; ++i) { if (c->ev[i].step < firstStep) { firstStep = c->ev[i].step; } }
     }
 
+    int top = -1000, topLen = 1, topVel = 0;
+    bool own = false;
     for (int i = 0; i < c->count && budget > 0; ++i) {
       const Event& e = c->ev[i];
       int len = e.len;
-      if (breakMode && !c->isDrum()) {
+      if (breakMode && melodic) {
         if (e.step != firstStep) { continue; }
         len = kSteps;                                     // hold through the bar
       } else if (e.step != step) {
@@ -300,53 +392,140 @@ void Engine::stepEvents(int step)
       }
       int note = resolvePitch(*c, e);
       if (breakMode && c->isDrum() && isKickOrSnare(note)) { continue; }
+      if (fillNow && c->isDrum() && isHat(note)) { continue; }   // the fill takes over
 
       float p = e.prob / 255.0f;
       if (lv > 0) { p = p + lv * (1.0f - p); }
       else if (lv < 0 && p < -lv) { p = 0; }
-      if (p < 1.0f && !_rng.chance(p)) { continue; }
+      // the same decision every bar; the randomness knob re-rolls some
+      const float u = (rnd > 0 && _rng.chance(kReroll * rnd)) ? _rng.unit() : hashUnit(c->seed, (uint32_t)i);
+      if (u >= p) { continue; }
 
-      float vel = e.vel * (1.0f + 0.2f * lv);
-      noteOn(c->channel, (uint8_t)note, (uint8_t)clampv((int)vel, 1, 127),
-             (uint32_t)(len * kTicksPerStep - 2), (uint8_t)s);
+      if (melodic && !breakMode) {
+        if (rnd > 0 && !chords) {
+          // passing tone (never on the bar head or the middle of the bar)
+          if (step != 0 && step != 8 && _rng.chance(0.3f * rnd)) {
+            note = _chord.scaleNeighbor(note - _transpose, _rng.chance(0.5f) ? 1 : -1) + _transpose;
+          }
+          if (_rng.chance(0.12f * rnd)) { note += (bassRow || note < 72) ? 12 : -12; }
+        }
+        if (line && !bassRow && lv >= kOctaveShiftLevel) { note += 12; }
+        if (drive && len > 2) { len = 2; }
+        note = foldNote(note);
+      }
+
+      const int vel = clampv((int)(e.vel * (1.0f + 0.1f * lv)), 1, 127);
+      const uint32_t lenTicks = (uint32_t)(len * kTicksPerStep - 2);
+      noteOn(c->channel, (uint8_t)note, (uint8_t)vel, lenTicks, (uint8_t)s);
+      --budget;
+      own = true;
+      if (line && !bassRow && lv >= kOctaveDoubleLevel && budget > 0 && note + 12 <= 108) {
+        noteOn(c->channel, (uint8_t)(note + 12), (uint8_t)clampv(vel * 3 / 4, 1, 127), lenTicks, (uint8_t)s);
+        --budget;
+      }
+      if (chords && e.kind == PitchKind::Chord) {
+        int idx = e.value + e.octave * _chord.ntones;
+        if (idx > top) { top = idx; topLen = len; topVel = vel; }
+      }
+    }
+
+    // lever up: thicker chords, one or two more chord tones on top
+    if (chords && top > -1000 && lv >= kChordAddLevel && !breakMode) {
+      const int extra = lv >= kChordAdd2Level ? 2 : 1;
+      for (int k = 1; k <= extra && budget > 0; ++k) {
+        Event x; x.kind = PitchKind::Chord; x.value = (int8_t)(top + k); x.octave = 0;
+        noteOn(c->channel, (uint8_t)resolvePitch(*c, x), (uint8_t)clampv(topVel * 7 / 8, 1, 127),
+               (uint32_t)(topLen * kTicksPerStep - 2), (uint8_t)s);
+        --budget;
+      }
+    }
+    // lever up: the bass drives straight 8ths on the chord root (octaves near the top)
+    if (drive && !own && (step % 2) == 0 && budget > 0) {
+      Event x; x.kind = PitchKind::Chord; x.value = 0;
+      x.octave = (lv >= kFillLevel && (step % 4) == 2) ? 1 : 0;
+      noteOn(c->channel, (uint8_t)resolvePitch(*c, x), (uint8_t)((step % 4) == 0 ? 96 : 82),
+             (uint32_t)(2 * kTicksPerStep - 4), (uint8_t)s);
       --budget;
     }
   }
 
+  if (fillNow) { randomFill(step, budget); }
   leverExtras(step, budget);
   soloStep(step);
 }
 
-// lever up: 16th hats and, near the top, a snare roll fill
+int Engine::playingDrumSlot() const
+{
+  for (int s = 0; s < kCols; ++s) {
+    if (_clip[s] && _playing[s] && s != _soloSlot && _clip[s]->isDrum()) { return s; }
+  }
+  return -1;
+}
+
+// randomness: a one-beat fill (steps 12-15), then a crash on the next bar head
+void Engine::randomFill(int step, int& budget)
+{
+  if (budget <= 0) { return; }
+  const int d = playingDrumSlot();
+  if (d < 0) { return; }
+  static constexpr uint8_t pat[3][4] = {
+    { D_HI_TOM, D_HI_MID_TOM, D_MID_TOM, D_FLOOR_TOM },   // toms down
+    { D_SNARE, D_SNARE, D_SNARE, D_SNARE },               // snare 16ths
+    { D_SNARE, D_SNARE, D_MID_TOM, D_FLOOR_TOM },         // snare into toms
+  };
+  const int i = step - 12;
+  noteOn(kDrumChannel, pat[_fillKind][i], (uint8_t)(78 + i * 12), 20, (uint8_t)d);
+  --budget;
+  if (step == 15) {
+    if (budget > 0) { noteOn(kDrumChannel, D_KICK, 90, 20, (uint8_t)d); --budget; }
+    _crashNext = true;
+  }
+}
+
+// lever up: 16th hats, ghost snares, off-beat kicks, a crash and, near the
+// top, a snare roll fill
 void Engine::leverExtras(int step, int& budget)
 {
   const float lv = lever();
+  if (lv < 0.3f) { _crashArmed = true; }
   if (lv < kHatLevel || budget <= 0) { return; }
   int drumSlot = -1;
-  bool hatHere = false, anyHat = false;
+  bool hatHere = false, kickHere = false;
+  uint8_t hatNote = D_CLOSED_HH;
   for (int s = 0; s < kCols; ++s) {
     Clip* c = _clip[s];
     if (!c || !_playing[s] || s == _soloSlot || !c->isDrum()) { continue; }
     if (drumSlot < 0) { drumSlot = s; }
     for (int i = 0; i < c->count; ++i) {
-      if (isHat(c->ev[i].value)) {
-        anyHat = true;
+      const int v = c->ev[i].value;
+      if (isHat(v)) {
+        if (v == D_RIDE) { hatNote = D_RIDE; }            // keep the ride in jazz
         if (c->ev[i].step == step) { hatHere = true; }
       }
+      if (v == D_KICK && c->ev[i].step == step) { kickHere = true; }
     }
   }
   if (drumSlot < 0) { return; }
-  (void)anyHat;
+  const uint8_t ds = (uint8_t)drumSlot;
   if (!hatHere) {
-    noteOn(kDrumChannel, 42, (uint8_t)(step % 4 == 0 ? 80 : 58 + _rng.range(10)), 20, (uint8_t)drumSlot);
+    noteOn(kDrumChannel, hatNote, (uint8_t)(step % 4 == 0 ? 80 : 58 + _rng.range(10)), 20, ds);
     --budget;
   }
+  if (lv >= kGhostLevel && (step == 3 || step == 11) && budget > 0) {
+    noteOn(kDrumChannel, D_SNARE, (uint8_t)(34 + _rng.range(10)), 10, ds);
+    --budget;
+  }
+  if (lv >= kKickPushLevel && (step == 6 || step == 14) && !kickHere && budget > 0) {
+    noteOn(kDrumChannel, D_KICK, 92, 20, ds);
+    --budget;
+  }
+  if (lv >= kCrashLevel && _crashArmed) { _crashArmed = false; _crashNext = true; }
   if (lv >= kFillLevel && step >= 12 && budget > 0) {
     uint8_t v = (uint8_t)clampv(70 + (step - 12) * 14, 1, 127);
-    noteOn(kDrumChannel, 38, v, 10, (uint8_t)drumSlot);
+    noteOn(kDrumChannel, D_SNARE, v, 10, ds);
     --budget;
     if (step >= 14 && _ndelayed < 16) {
-      _delayed[_ndelayed++] = Delayed{ kDrumChannel, 38, (uint8_t)(v - 8), (uint8_t)drumSlot, 10, _abs + 12 };
+      _delayed[_ndelayed++] = Delayed{ kDrumChannel, D_SNARE, (uint8_t)(v - 8), ds, 10, _abs + 12 };
     }
   }
 }

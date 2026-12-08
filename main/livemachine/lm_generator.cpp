@@ -66,7 +66,7 @@ static void genDrums(const Style& st, const Features& f, Rng& rng, Clip& c, bool
   else { c.type = ClipType::DrumSnare; }
 
   const bool useClap = rng.chance(0.35f);
-  const bool useRide = rng.chance(0.2f);
+  const bool useRide = rng.chance(st.ride);
   int8_t low, mid, high;
   if (percussionOnly) {
     if (rng.chance(0.5f)) { low = LO_CONGA; mid = MUTE_CONGA; high = OPEN_CONGA; }
@@ -74,7 +74,7 @@ static void genDrums(const Style& st, const Features& f, Rng& rng, Clip& c, bool
   } else {
     low = KICK; mid = useClap ? CLAP : SNARE; high = useRide ? RIDE : CLOSED_HH;
   }
-  int8_t inst3[3] = { low, mid, high };
+  int8_t inst3[4] = { low, mid, high, PEDAL_HH };
 
   StepMask mask;
   auto put = [&](int step, int band, float vel, float prob, int len = 1) {
@@ -88,8 +88,12 @@ static void genDrums(const Style& st, const Features& f, Rng& rng, Clip& c, bool
 
   const float densityBias = 0.8f + 0.4f * st.density;
 
-  // skeleton: kick on 1, snare on 2 and 4 (only for kick/snare clips)
-  if (c.type == ClipType::DrumKick || c.type == ClipType::DrumSnare) {
+  // skeleton: kick on 1, snare on 2 and 4 (only for kick/snare clips).
+  // Jazz: a soft kick on every beat and the hi-hat foot on 2 and 4.
+  if (st.jazzFeel && !percussionOnly && (c.type == ClipType::DrumKick || c.type == ClipType::DrumSnare)) {
+    if (c.type == ClipType::DrumKick) { for (int s = 0; s < kSteps; s += 4) { put(s, 0, s == 0 ? 70 : 48, 1.0f); } }
+    put(4, 3, 80, 1.0f); put(12, 3, 80, 1.0f);
+  } else if (c.type == ClipType::DrumKick || c.type == ClipType::DrumSnare) {
     put(0, 0, 112, 1.0f);
     put(4, 1, 105, 1.0f);
     put(12, 1, 108, 1.0f);
@@ -133,8 +137,15 @@ static void genDrums(const Style& st, const Features& f, Rng& rng, Clip& c, bool
     put(s, band, vel, playProb);
   }
 
-  // hat-main clips: keep an 8th (or 16th) bed
-  if (c.type == ClipType::DrumHat) {
+  // hat-main clips: keep an 8th (or 16th) bed; jazz: the ride pattern
+  if (c.type == ClipType::DrumHat && st.jazzFeel) {
+    static constexpr uint8_t ride[6] = { 0, 4, 6, 8, 12, 14 };
+    for (int i = 0; i < 6; ++i) {
+      int s = ride[i];
+      put(s, 2, (s % 4 == 0) ? 82.0f : 62.0f, (s == 6 || s == 14) ? 0.9f : 1.0f);
+    }
+    put(4, 3, 75, 1.0f); put(12, 3, 75, 1.0f);
+  } else if (c.type == ClipType::DrumHat) {
     bool sixteenth = f.jagged > 0.45f || f.fill > 0.8f;
     for (int s = 0; s < kSteps; s += sixteenth ? 1 : 2) {
       float accent = (s % 4 == 0) ? 85.0f : ((s % 2 == 0) ? 70.0f : 55.0f);
@@ -162,11 +173,45 @@ static void genDrums(const Style& st, const Features& f, Rng& rng, Clip& c, bool
 }
 
 // ------------------------------------------------------------------- bass
+// Jazz: a walking line, one chord tone per beat. The drawing picks the
+// shape (rising, arched, falling) and adds a pickup 8th.
+static void genWalkingBass(const Features& f, Rng& rng, Clip& c)
+{
+  static constexpr int8_t shapes[5][4] = {
+    { 0, 1, 2, 3 }, { 0, 1, 2, 1 }, { 0, 2, 3, 2 }, { 0, -1, -2, -1 }, { 0, 2, 1, -1 },
+  };
+  // rise of the drawing from its first to its last column (height 1 = top)
+  int first = -1, last = -1;
+  for (int s = 0; s < kSteps; ++s) { if (f.occupied[s]) { if (first < 0) { first = s; } last = s; } }
+  const float rise = (first >= 0 && last > first) ? f.height[last] - f.height[first] : 0.0f;
+  int shape;
+  if (f.closed > 0.5f) { shape = 1 + rng.range(2); }                     // round: up and back
+  else if (rise > 0.15f) { shape = 0; }                                   // drawn upwards
+  else if (rise < -0.15f) { shape = 3; }                                  // drawn downwards
+  else { shape = rng.range(5); }
+  for (int b = 0; b < 4; ++b) {
+    Event e;
+    e.step = (uint8_t)(b * 4); e.len = 4;
+    e.vel = vel8((b == 0 ? 96.0f : 84.0f) + 20.0f * f.speed[b * 4]);
+    e.prob = 255; e.kind = PitchKind::Chord; e.value = shapes[shape][b]; e.octave = 0;
+    c.add(e);
+  }
+  if (f.jagged > 0.4f || rng.chance(0.3f)) {
+    // pickup on the swung "and" of 4, a chord tone next to the last beat
+    Event e;
+    e.step = 14; e.len = 2; e.vel = 70; e.prob = prob8(0.7f);
+    e.kind = PitchKind::Chord; e.value = (int8_t)(shapes[shape][3] + (rng.chance(0.5f) ? 1 : -1)); e.octave = 0;
+    c.ev[c.count - 1].len = 2;
+    c.add(e);
+  }
+}
+
 static void genBass(const Style& st, const Features& f, Rng& rng, Clip& c, bool riff)
 {
   c.type = riff ? ClipType::BassRiff : ClipType::Bass;
   c.baseNote = 36;
   c.rangeLow = -3; c.rangeHigh = 10;
+  if (st.jazzFeel && !riff) { genWalkingBass(f, rng, c); return; }
 
   uint16_t hits = (uint16_t)(f.peaks | f.valleys | 1u);
   if (popcount16(hits) < 3) {
