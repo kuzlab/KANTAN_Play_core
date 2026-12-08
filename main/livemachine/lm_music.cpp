@@ -30,7 +30,6 @@ Chord Chord::make(const ChordDef& def)
 {
   Chord c;
   c.root = (int8_t)(((def.root % 12) + 12) % 12);
-  c.quality = def.quality;
   switch (def.quality) {
   case Quality::Maj:  c.ntones = 3; c.tones[0] = 0; c.tones[1] = 4; c.tones[2] = 7; break;
   case Quality::Min:  c.ntones = 3; c.tones[0] = 0; c.tones[1] = 3; c.tones[2] = 7; break;
@@ -142,19 +141,18 @@ static const Style kStyles[kStyleCount] = {
       { "", 0, {} },
     },
     0x60A000,     // teal
-    0.0f, 0.2f, false, true, 6, 0 },
-  { "JAZZ", 132, 0.0f, 0.50f, 0.45f, 0.15f, 0.06f, 32,
-    { 0, 4, 11, 26, 65, 59 }, 6,        // Piano, E.Piano, Vibes, Jazz Gt | leads: Vibes, Jazz Gt, Alto Sax, Muted Tp
-    { 32, 35, 33, 0, 0, 0 }, 3,         // Acoustic, Fretless, Finger
-    { 8, 98, 112, 0, 0, 0 }, 3,         // Celesta, Crystal, Tinkle Bell
+    0.0f, 0.2f, false, true },
+  { "DnB", 174, 0.0f, 0.65f, 0.60f, 0.15f, 0.08f, 0,
+    { 89, 94, 4, 81, 80, 50 }, 6,       // Warm Pad, Halo, E.Piano, Saw, Square, Synth Strings
+    { 39, 38, 87, 0, 0, 0 }, 3,         // Synth Bass 2, Synth Bass 1, Bass&Lead
+    { 102, 103, 119, 0, 0, 0 }, 3,      // Echoes, Sci-fi, Reverse Cymbal
     3, {
-      { "ii7-V7-IM7-VI7", 4, { CH(2, Min7), CH(7, Dom7), CH(0, Maj7), CH(9, Dom7) } },
-      { "IM7-vi7-ii7-V7", 4, { CH(0, Maj7), CH(9, Min7), CH(2, Min7), CH(7, Dom7) } },
-      { "Blues",          8, { CH(0, Dom7), CH(5, Dom7), CH(0, Dom7), CH(0, Dom7),
-                               CH(5, Dom7), CH(5, Dom7), CH(0, Dom7), CH(7, Dom7) } },
+      { "i7-VIM7-iv7-v7", 4, { CH(9, Min7), CH(5, Maj7), CH(2, Min7), CH(4, Min7) } },
+      { "i-VI-III-VII",   4, { CH(9, Min), CH(5, Maj), CH(0, Maj), CH(7, Maj) } },
+      { "i7-iv7",         4, { CH(9, Min7), CH(9, Min7), CH(2, Min7), CH(2, Min7) } },
     },
-    0x1060FF,     // orange
-    0.67f, 0.85f, true, true, 4, 2 },
+    0x00FF80,     // lime
+    0.0f, 0.1f, true, false },
   { "ROCK", 128, 0.0f, 0.65f, 0.25f, 0.12f, 0.06f, 16,
     { 29, 30, 18, 27, 61, 81 }, 6,      // Overdrive, Distortion, Rock Organ, Clean Gt, Brass, Saw
     { 34, 33, 35, 0, 0, 0 }, 3,         // Pick, Finger, Fretless
@@ -165,7 +163,7 @@ static const Style kStyles[kStyleCount] = {
       { "I-IV-V-IV",   4, { CH(0, Maj), CH(5, Maj), CH(7, Maj), CH(5, Maj) } },
     },
     0x2020FF,     // red
-    0.0f, 0.2f, false, false, 6, 0 },
+    0.0f, 0.2f, false, false },
   { "DANCE", 124, 0.08f, 0.70f, 0.60f, 0.18f, 0.10f, 25,
     { 81, 80, 90, 87, 94, 50 }, 6,      // Saw, Square, Polysynth, Bass&Lead, Halo, Synth Str
     { 38, 39, 87, 0, 0, 0 }, 3,         // Synth Bass 1/2, Bass&Lead
@@ -177,7 +175,7 @@ static const Style kStyles[kStyleCount] = {
                             CH(5, Maj), CH(5, Maj), CH(7, Maj), CH(7, Maj) } },
     },
     0xFF40C0,     // purple
-    0.0f, 0.15f, false, false, 6, 0 },
+    0.0f, 0.15f, false, false },
 };
 
 #undef CH

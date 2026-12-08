@@ -37,31 +37,6 @@ static inline float hashUnit(uint32_t a, uint32_t b)
   return (h >> 8) * (1.0f / 16777216.0f);
 }
 
-static inline int floorDivI(int a, int b) { return (a >= 0) ? a / b : -((-a + b - 1) / b); }
-// the chord root folded into F#..F, as Chord::chordTone does
-static inline int foldedRoot(const Chord& ch) { return ch.root >= 7 ? ch.root - 12 : ch.root; }
-
-// Jazz piano voicings without the root (the bass has it): 3-5-7-9 style,
-// with the 13th on dominants and 6/9 on triads. index wraps into octaves;
-// the bottom note stays in [base - 10, base + 2) so the chords move little.
-static int jazzVoicing(const Chord& ch, int base, int index)
-{
-  static constexpr int8_t iv[6][4] = {
-    { 4, 7, 9, 14 },    // Maj  -> 6/9
-    { 3, 7, 9, 14 },    // Min  -> m6/9
-    { 4, 9, 10, 14 },   // Dom7 -> 3 13 b7 9
-    { 4, 7, 11, 14 },   // Maj7 -> 3 5 7 9
-    { 3, 7, 10, 14 },   // Min7 -> b3 5 b7 9
-    { 5, 7, 10, 14 },   // Sus4 -> 4 5 b7 9
-  };
-  const int8_t* v = iv[(int)ch.quality];
-  int low = base + foldedRoot(ch) + v[0];
-  while (low < base - 10) { low += 12; }
-  while (low >= base + 2) { low -= 12; }
-  const int q = floorDivI(index, 4), r = index - q * 4;
-  return low + (v[r] - v[0]) + 12 * q;
-}
-
 static inline int foldNote(int n)
 {
   while (n > 108) { n -= 12; }
@@ -82,7 +57,6 @@ void Engine::init(MidiSink* sink, int styleIndex)
   const Style& st = style(_style);
   _prog = &st.progs[0];
   _chord = _chordBase = Chord::make(_prog->chords[0]);
-  _nextChord = Chord::make(_prog->chords[1 % _prog->length]);
   updateSwing();
   setTempo(st.bpm);
   setupChannels();
@@ -91,7 +65,6 @@ void Engine::init(MidiSink* sink, int styleIndex)
 void Engine::updateSwing()
 {
   const Style& st = style(_style);
-  _jazz = st.jazzFeel;
   for (int s = 0; s < kSteps; ++s) { _stepTick[s] = s * kTicksPerStep + swingOffsetTicks(st, s & 3); }
 }
 
@@ -313,9 +286,6 @@ void Engine::barHead()
   const ChordDef& def = _prog->chords[_progBar % _prog->length];
   _chord = _chordBase = Chord::make(def);
   _susActive = false;
-  // the next bar's chord (a progression queued for the boundary starts there)
-  if (_progBar + 1 >= _prog->length && _pendingProg) { _nextChord = Chord::make(_pendingProg->chords[0]); }
-  else { _nextChord = Chord::make(_prog->chords[(_progBar + 1) % _prog->length]); }
   const float rnd = randomness();
   if (rnd > 0 && lever() > kBreakLevel) {
     // randomness: read the chord as a seventh, or delay it with a sus4
@@ -365,21 +335,7 @@ int Engine::resolvePitch(const Clip& c, const Event& e) const
   case PitchKind::Drum:
     return e.value;
   case PitchKind::Chord:
-    if (_jazz && (c.type == ClipType::Pad || c.type == ClipType::Comp)) {
-      n = jazzVoicing(_chord, c.baseNote, e.value + e.octave * 4);
-    } else {
-      n = _chord.chordTone(c.baseNote, e.value, e.octave);
-    }
-    break;
-  case PitchKind::ChordScale: {
-    int ri = 0;
-    for (int i = 0; i < 7; ++i) { if (_chord.scale[i] == _chord.root) { ri = i; } }
-    const int deg = ri + e.value, q = floorDivI(deg, 7), r = deg - q * 7;
-    n = c.baseNote + _chord.scale[r] + 12 * (q + e.octave) + (_chord.root >= 7 ? -12 : 0);
-    break;
-  }
-  case PitchKind::Approach:
-    n = c.baseNote + foldedRoot(_nextChord) + (e.value >= 0 ? 1 : -1) + 12 * e.octave;
+    n = _chord.chordTone(c.baseNote, e.value, e.octave);
     break;
   case PitchKind::Scale:
   default:
@@ -518,10 +474,8 @@ void Engine::randomFill(int step, int& budget)
     { D_SNARE, D_SNARE, D_MID_TOM, D_FLOOR_TOM },         // snare into toms
   };
   const int i = step - 12;
-  if (_jazz && step == 15) { return; }   // jazz: a triplet on the last beat (12, 13, 14)
   noteOn(kDrumChannel, pat[_fillKind][i], (uint8_t)(78 + i * 12), 20, (uint8_t)d);
   --budget;
-  if (_jazz && step == 14) { _crashNext = true; }
   if (step == 15) {
     if (budget > 0) { noteOn(kDrumChannel, D_KICK, 90, 20, (uint8_t)d); --budget; }
     _crashNext = true;
@@ -545,7 +499,7 @@ void Engine::leverExtras(int step, int& budget)
     for (int i = 0; i < c->count; ++i) {
       const int v = c->ev[i].value;
       if (isHat(v)) {
-        if (v == D_RIDE) { hatNote = D_RIDE; }            // keep the ride in jazz
+        if (v == D_RIDE) { hatNote = D_RIDE; }            // keep the ride
         if (c->ev[i].step == step) { hatHere = true; }
       }
       if (v == D_KICK && c->ev[i].step == step) { kickHere = true; }
@@ -553,14 +507,11 @@ void Engine::leverExtras(int step, int& budget)
   }
   if (drumSlot < 0) { return; }
   const uint8_t ds = (uint8_t)drumSlot;
-  // jazz: nothing between the triplet grid (the last 16th of a beat), the
-  // ride on 8ths instead of 16ths, ghost snares on the triplet middle
-  if (_jazz && (step % 4) == 3) { return; }
-  if (!hatHere && !(_jazz && (step & 1))) {
+  if (!hatHere) {
     noteOn(kDrumChannel, hatNote, (uint8_t)(step % 4 == 0 ? 80 : 58 + _rng.range(10)), 20, ds);
     --budget;
   }
-  if (lv >= kGhostLevel && (_jazz ? (step == 5 || step == 13) : (step == 3 || step == 11)) && budget > 0) {
+  if (lv >= kGhostLevel && (step == 3 || step == 11) && budget > 0) {
     noteOn(kDrumChannel, D_SNARE, (uint8_t)(34 + _rng.range(10)), 10, ds);
     --budget;
   }
@@ -573,7 +524,7 @@ void Engine::leverExtras(int step, int& budget)
     uint8_t v = (uint8_t)clampv(70 + (step - 12) * 14, 1, 127);
     noteOn(kDrumChannel, D_SNARE, v, 10, ds);
     --budget;
-    if (step >= 14 && !_jazz && _ndelayed < 16) {
+    if (step >= 14 && _ndelayed < 16) {
       _delayed[_ndelayed++] = Delayed{ kDrumChannel, D_SNARE, (uint8_t)(v - 8), ds, 10, _abs + 12 };
     }
   }

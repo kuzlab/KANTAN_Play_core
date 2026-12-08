@@ -354,7 +354,7 @@ static void testPerformance()
       on[ch][e.d1]++; ++noteOns;
       if (e.tick != lastTick) { perTick = 0; lastTick = e.tick; }
       if (++perTick > maxPerTick) maxPerTick = perTick;
-      // jazz (1) and dance (3) are played: a note-on sits on one of their
+      // DnB (1) and dance (3) are played: a note-on sits on one of their
       // swung step positions, or 12 ticks after one (32nd rolls)
       const int inBeat = (int)(e.tick % kPPQN);
       bool ok = false;
@@ -491,91 +491,56 @@ static void testLeverUp()
   r.post(Cmd::Stop); r.run(1); r.reclaim();
 }
 
-static void testJazz()
+static void testDnb()
 {
-  printf("jazz\n");
+  printf("dnb\n");
+  CHECK(std::string(style(1).name) == "DnB" && style(1).bpm >= 170, "style 2 is a fast DnB");
   Runner r; r.eng.init(&r.sink, 1);
-  CHECK(std::string(style(1).name) == "JAZZ", "style 2 is jazz");
-  for (int s : { 2, 5 }) { Clip* c = new Clip(); defaultClip(s, 1, *c); r.post(Cmd::ReplaceClip, s, 1, c); }
+  for (int s : { 0, 2, 5 }) { Clip* c = new Clip(); defaultClip(s, 1, *c); r.post(Cmd::ReplaceClip, s, 1, c); }
   r.post(Cmd::Start);
   r.bars(1);
   size_t a = r.sink.ev.size(); r.bars(1);
-  bool swung = false, straight8 = false;
-  int bassOns = 0;
+  bool kick[kSteps] = {}, snare[kSteps] = {};
+  int hats = 0, bassOns = 0;
   for (size_t i = a; i < r.sink.ev.size(); ++i) {
     auto& e = r.sink.ev[i];
     if ((e.st & 0xF0) != 0x90 || e.d2 == 0) continue;
-    int inBeat = (int)(e.tick % kPPQN);
-    if ((e.st & 0x0F) == 9 && inBeat == 2 * kTicksPerStep + swingOffsetTicks(style(1), 2)) swung = true;
-    if ((e.st & 0x0F) == 9 && inBeat == 2 * kTicksPerStep) straight8 = true;
-    if ((e.st & 0x0F) == 6 - 1) ++bassOns;
+    int step = (int)((e.tick % kTicksPerBar) / kTicksPerStep);
+    if ((e.st & 0x0F) == 9) {
+      if (e.d1 == 36) kick[step] = true;
+      if (e.d1 == 38 && e.d2 >= 90) snare[step] = true;
+      if (e.d1 == 42) ++hats;
+    }
+    if ((e.st & 0x0F) == 5) ++bassOns;
   }
-  CHECK(swung && !straight8, "ride on the swung 8th");
-  CHECK(bassOns >= 4, "walking bass on every beat (%d)", bassOns);
+  CHECK(kick[0] && kick[10] && !kick[8], "two-step kick: 1 and the and of 3, not on 3");
+  CHECK(snare[4] && snare[12], "snare on 2 and 4");
+  CHECK(hats >= 10, "16th hats (%d)", hats);
+  CHECK(bassOns >= 2 && bassOns <= 6, "held sub bass with a few re-hits (%d)", bassOns);
+  r.post(Cmd::Stop); r.run(1); r.reclaim();
+}
 
+static void testRit()
+{
+  printf("ritardando\n");
+  Runner r; r.eng.init(&r.sink, 0);
+  r.post(Cmd::Start); r.bars(1);
   const uint32_t q8 = r.eng.usPerTickQ8();
   r.eng.setLever(-1.0f); r.bars(2);
   const uint32_t slow = r.eng.usPerTickQ8();
   r.eng.setLever(0.0f); r.bars(1);
   printf("  tick %u -> %u (rit) -> %u (a tempo)\n", q8 >> 8, slow >> 8, r.eng.usPerTickQ8() >> 8);
-  CHECK(slow > q8 * 11 / 10, "lever down slows the tempo in jazz");
+  CHECK(slow > q8 * 11 / 10, "lever down slows the tempo in chill");
   CHECK(r.eng.usPerTickQ8() == q8, "a tempo at the bar head after the lever lets go");
-  r.post(Cmd::Stop); r.run(1); r.reclaim();
+  r.post(Cmd::Stop); r.run(1);
 
-  // everything in the jazz style sits on the triplet grid, voicings are
-  // rootless, and the walking bass approaches the next root by a half step
-  {
-    Runner j; j.eng.init(&j.sink, 1);
-    int compSlot = -1;
-    for (int s2 = 0; s2 < kSlots; ++s2) {
-      Clip* c = new Clip(); defaultClip(s2, 1, *c);
-      if (c->type == ClipType::Comp && compSlot < 0) compSlot = s2;
-      j.post(Cmd::ReplaceClip, s2, 1, c);
-    }
-    j.post(Cmd::Start);
-    j.bars(8);
-    int offTriplet = 0;
-    std::vector<int> bassFirst(9, -1), bassLast(9, -1);
-    const int compCh = compSlot >= 0 ? slotChannel(compSlot) : -1;
-    for (auto& e : j.sink.ev) {
-      if ((e.st & 0xF0) != 0x90 || e.d2 == 0) continue;
-      int inBeat = (int)(e.tick % kPPQN);
-      if (inBeat != 0 && inBeat != 32 && inBeat != 64) ++offTriplet;
-      int bar = (int)(e.tick / kTicksPerBar);
-      if (bar > 8) continue;
-      if ((e.st & 0x0F) == 5) { if (bassFirst[bar] < 0) bassFirst[bar] = e.d1; bassLast[bar] = e.d1; }
-    }
-    CHECK(offTriplet == 0, "jazz: %d note-ons off the triplet grid", offTriplet);
-    int approaches = 0;
-    for (int b = 0; b + 1 < 8; ++b) {
-      if (bassLast[b] < 0 || bassFirst[b + 1] < 0) continue;
-      int d = bassLast[b] - bassFirst[b + 1];
-      if (d == 1 || d == -1) ++approaches;
-    }
-    CHECK(approaches == 7, "walking bass: beat 4 a half step from the next root (%d of 7)", approaches);
-    CHECK(compSlot >= 0, "a comping slot in the jazz defaults");
-    j.post(Cmd::Stop); j.run(1); j.reclaim();
-
-    // the voicing alone (with all 15 slots the per-step cap thins it)
-    std::vector<int> g7;
-    Runner v; v.eng.init(&v.sink, 1);
-    for (int s2 : { 5, compSlot }) { Clip* c = new Clip(); defaultClip(s2, 1, *c); v.post(Cmd::ReplaceClip, s2, 1, c); }
-    v.post(Cmd::Start);
-    v.bars(2);
-    for (auto& e : v.sink.ev) {
-      if ((e.st & 0xF0) == 0x90 && e.d2 > 0 && (int)(e.st & 0x0F) == compCh && e.tick == (uint32_t)kTicksPerBar) g7.push_back(e.d1 % 12);
-    }
-    v.post(Cmd::Stop); v.run(1); v.reclaim();
-    // bar 1 of ii7-V7-IM7-VI7 is G7: rootless 3 13 b7 9 = B E F A
-    std::sort(g7.begin(), g7.end());
-    CHECK(g7 == std::vector<int>({ 4, 5, 9, 11 }), "G7 voiced as B E F A (got %d notes)", (int)g7.size());
+  for (int st : { 1, 2 }) {
+    Runner k; k.eng.init(&k.sink, st);
+    const uint32_t rq = k.eng.usPerTickQ8();
+    k.post(Cmd::Start); k.eng.setLever(-1.0f); k.bars(2);
+    CHECK(k.eng.usPerTickQ8() == rq, "no rit in %s", style(st).name);
+    k.post(Cmd::Stop); k.run(1);
   }
-
-  Runner k; k.eng.init(&k.sink, 2);
-  const uint32_t rq = k.eng.usPerTickQ8();
-  k.post(Cmd::Start); k.eng.setLever(-1.0f); k.bars(2);
-  CHECK(k.eng.usPerTickQ8() == rq, "no rit in rock");
-  k.post(Cmd::Stop); k.run(1);
 }
 
 int main()
@@ -589,7 +554,8 @@ int main()
   testBreakAndFill();
   testRandomness();
   testLeverUp();
-  testJazz();
+  testDnb();
+  testRit();
   testPerformance();
   printf(g_fail ? "\n%d check(s) FAILED\n" : "\nall checks passed\n", g_fail);
   return g_fail ? 1 : 0;

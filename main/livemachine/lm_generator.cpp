@@ -4,6 +4,7 @@
 #include "lm_generator.hpp"
 
 #include <math.h>
+#include <stdlib.h>
 #include <initializer_list>
 
 namespace lm {
@@ -36,10 +37,8 @@ void applyStyleProgram(Clip& c, int styleIndex)
     c.program = st.fx[c.programSlot % st.nFx];
   } else if (c.type == ClipType::Bass || c.type == ClipType::BassRiff) {
     c.program = st.bass[c.programSlot % st.nBass];
-  } else if (c.type == ClipType::Lead) {
-    c.program = st.upper[st.leadFrom + c.programSlot % (st.nUpper - st.leadFrom)];
   } else {
-    c.program = st.upper[c.programSlot % st.nChordUpper];
+    c.program = st.upper[c.programSlot % st.nUpper];
   }
 }
 
@@ -91,22 +90,20 @@ static void genDrums(const Style& st, const Features& f, Rng& rng, Clip& c, bool
   const float densityBias = 0.8f + 0.4f * st.density;
 
   // skeleton: kick on 1, snare on 2 and 4 (only for kick/snare clips).
-  // Jazz: a soft kick on every beat and the hi-hat foot on 2 and 4.
-  if (st.jazzFeel && !percussionOnly && (c.type == ClipType::DrumKick || c.type == ClipType::DrumSnare)) {
-    if (c.type == ClipType::DrumKick) { for (int s = 0; s < kSteps; s += 4) { put(s, 0, s == 0 ? 70 : 48, 1.0f); } }
-    put(4, 3, 80, 1.0f); put(12, 3, 80, 1.0f);
-  } else if (c.type == ClipType::DrumKick || c.type == ClipType::DrumSnare) {
+  // DnB: the two-step, a second kick on the "and" of 3.
+  if (c.type == ClipType::DrumKick || c.type == ClipType::DrumSnare) {
     put(0, 0, 112, 1.0f);
-    put(4, 1, 105, 1.0f);
-    put(12, 1, 108, 1.0f);
-    if (c.type == ClipType::DrumKick && st.offbeat > 0.5f) {   // four on the floor
+    put(4, 1, 108, 1.0f);
+    put(12, 1, 110, 1.0f);
+    if (c.type == ClipType::DrumKick && st.dnbFeel) {
+      put(10, 0, 108, 1.0f);
+    } else if (c.type == ClipType::DrumKick && st.offbeat > 0.5f) {   // four on the floor
       put(4, 0, 105, 1.0f); put(8, 0, 108, 1.0f); put(12, 0, 105, 1.0f);
     }
   }
 
   // the drawing: one instrument per column from the column height
   for (int s = 0; s < kSteps; ++s) {
-    if (st.jazzFeel && (s & 1)) { continue; }   // jazz: swung 8ths, no 16ths
     float p = 0;
     int band;
     float vel;
@@ -124,7 +121,11 @@ static void genDrums(const Style& st, const Features& f, Rng& rng, Clip& c, bool
     // metric weight: a continuous stroke fills every column, so the beat
     // position decides what is likely for each instrument
     float w;
-    if (band == 0) {        // kick
+    if (st.dnbFeel && band == 0) {          // kick: around the two-step
+      w = (s == 0 || s == 10) ? 1.0f : ((s == 2 || s == 7 || s == 11) ? 0.45f : 0.1f);
+    } else if (st.dnbFeel && band == 1) {   // snare: backbeat, the rest ghosts
+      w = (s == 4 || s == 12) ? 1.0f : 0.35f;
+    } else if (band == 0) {        // kick
       w = (s % 4 == 0) ? 1.0f : (s % 2 == 0 ? 0.6f : 0.3f + 0.4f * st.offbeat);
     } else if (band == 1) { // snare / clap
       w = (s == 4 || s == 12) ? 1.0f : (s % 2 == 0 ? 0.35f : 0.25f + 0.3f * st.offbeat);
@@ -137,18 +138,18 @@ static void genDrums(const Style& st, const Features& f, Rng& rng, Clip& c, bool
     float playProb = f.density[s] >= 0.5f ? 1.0f : 0.55f + 0.45f * f.density[s];
     // off-beat 16ths sound softer
     if (s & 1) { vel *= 0.85f; }
-    if (st.jazzFeel && band == 1) { vel = 38.0f + 34.0f * f.speed[s]; }   // snare comping, soft
+    if (st.dnbFeel && band == 1 && s != 4 && s != 12) { vel = 40.0f + 25.0f * f.speed[s]; }   // ghost snares
     put(s, band, vel, playProb);
   }
 
-  // hat-main clips: keep an 8th (or 16th) bed; jazz: the ride pattern
-  if (c.type == ClipType::DrumHat && st.jazzFeel) {
-    static constexpr uint8_t ride[6] = { 0, 4, 6, 8, 12, 14 };
-    for (int i = 0; i < 6; ++i) {
-      int s = ride[i];
-      put(s, 2, (s % 4 == 0) ? 82.0f : 62.0f, (s == 6 || s == 14) ? 0.9f : 1.0f);
+  // hat-main clips: keep an 8th (or 16th) bed; DnB: always 16ths, the
+  // off-beat 8ths accented
+  if (c.type == ClipType::DrumHat && st.dnbFeel) {
+    for (int s = 0; s < kSteps; ++s) {
+      float accent = (s % 4 == 2) ? 88.0f : ((s % 2 == 0) ? 68.0f : 48.0f);
+      float p = (s % 2 == 0) ? 1.0f : 0.55f + 0.4f * f.jagged;
+      if (place(rng, p, st.randomness)) { put(s, 2, accent, (s % 2 == 0) ? 1.0f : 0.7f); }
     }
-    put(4, 3, 75, 1.0f); put(12, 3, 75, 1.0f);
   } else if (c.type == ClipType::DrumHat) {
     bool sixteenth = f.jagged > 0.45f || f.fill > 0.8f;
     for (int s = 0; s < kSteps; s += sixteenth ? 1 : 2) {
@@ -161,7 +162,6 @@ static void genDrums(const Style& st, const Features& f, Rng& rng, Clip& c, bool
   // jaggedness: ghost notes on off-beats next to drawn columns
   float ghost = f.jagged * (0.3f + 0.7f * st.offbeat);
   for (int s = 1; s < kSteps; s += 2) {
-    if (st.jazzFeel && (s & 3) == 3) { continue; }   // jazz: only the triplet middle
     bool near = f.occupied[s - 1] || (s + 1 < kSteps && f.occupied[s + 1]);
     if (!near) { continue; }
     if (rng.chance(ghost * 0.6f)) {
@@ -178,47 +178,34 @@ static void genDrums(const Style& st, const Features& f, Rng& rng, Clip& c, bool
 }
 
 // ------------------------------------------------------------------- bass
-// Jazz: a walking line, one note per beat. Beats 1-3 follow the chord
-// (arpeggio or chord scale), beat 4 is a half step above or below the next
-// bar's root. The drawing picks the shape and may add a skip note.
-static void genWalkingBass(const Features& f, Rng& rng, Clip& c)
+// DnB: a sub bass that holds the root from the bar head and hits again on
+// the break's accents. The drawing's peaks and valleys pick extra hits
+// (moved to the nearest accent position) and their height the pitch.
+static void genDnbBass(const Features& f, Rng& rng, Clip& c)
 {
-  struct Note { PitchKind k; int8_t v; };
-  static constexpr Note C0{ PitchKind::Chord, 0 };
-  static const Note shapes[5][3] = {
-    { C0, { PitchKind::ChordScale, 1 }, { PitchKind::ChordScale, 2 } },    // root, 2nd, 3rd
-    { C0, { PitchKind::Chord, 1 }, { PitchKind::Chord, 2 } },              // root, 3rd, 5th
-    { C0, { PitchKind::ChordScale, -1 }, { PitchKind::ChordScale, -2 } },  // root, 7th, 6th below
-    { C0, { PitchKind::Chord, 2 }, { PitchKind::ChordScale, 5 } },         // root, 5th, 6th
-    { C0, { PitchKind::ChordScale, 4 }, { PitchKind::Chord, 1 } },         // root, 5th, 3rd
-  };
-  // rise of the drawing from its first to its last column (height 1 = top)
-  int first = -1, last = -1;
-  for (int s = 0; s < kSteps; ++s) { if (f.occupied[s]) { if (first < 0) { first = s; } last = s; } }
-  const float rise = (first >= 0 && last > first) ? f.height[last] - f.height[first] : 0.0f;
-  int shape;
-  if (f.closed > 0.5f) { shape = 3 + rng.range(2); }                     // round
-  else if (rise > 0.15f) { shape = rng.range(2); }                        // drawn upwards
-  else if (rise < -0.15f) { shape = 2; }                                  // drawn downwards
-  else { shape = rng.range(5); }
-  for (int b = 0; b < 3; ++b) {
-    Event e;
-    e.step = (uint8_t)(b * 4); e.len = 4;
-    e.vel = vel8((b == 0 ? 98.0f : 86.0f) + 16.0f * f.speed[b * 4]);
-    e.prob = 255; e.kind = shapes[shape][b].k; e.value = shapes[shape][b].v; e.octave = 0;
-    c.add(e);
+  static constexpr int8_t accents[6] = { 0, 3, 6, 10, 11, 14 };
+  uint16_t hits = (uint16_t)((1u << 0) | (1u << 10));
+  const uint16_t marks = (uint16_t)(f.peaks | f.valleys);
+  for (int s = 0; s < kSteps; ++s) {
+    if (!(marks & (1u << s))) { continue; }
+    int best = 0;
+    for (int i = 1; i < 6; ++i) { if (abs(accents[i] - s) < abs(accents[best] - s)) { best = i; } }
+    hits |= (uint16_t)(1u << accents[best]);
   }
-  const int8_t side = rng.chance(0.5f) ? 1 : -1;
-  if (f.jagged > 0.4f || rng.chance(0.25f)) {
-    // skip note: beat 4 on the 5th, the approach on the swung "and"
+  if (f.jagged > 0.5f && rng.chance(0.6f)) { hits |= (uint16_t)(1u << 14); }
+  for (int s = 0; s < kSteps; ++s) {
+    if (!(hits & (1u << s))) { continue; }
+    int next = s + 1;
+    while (next < kSteps && !(hits & (1u << next))) { ++next; }
+    float h = f.occupied[s] ? f.height[s] : f.meanHeight;
     Event e;
-    e.step = 12; e.len = 2; e.vel = 84; e.prob = 255; e.kind = PitchKind::Chord; e.value = 2;
-    c.add(e);
-    e.step = 14; e.len = 2; e.vel = 72; e.kind = PitchKind::Approach; e.value = side;
-    c.add(e);
-  } else {
-    Event e;
-    e.step = 12; e.len = 4; e.vel = 86; e.prob = 255; e.kind = PitchKind::Approach; e.value = side;
+    e.step = (uint8_t)s; e.len = (uint8_t)clampv(next - s, 1, 10);
+    e.vel = vel8((s == 0 || s == 10) ? 104.0f : 88.0f + 20.0f * f.speed[s]);
+    e.prob = prob8((s == 0 || s == 10) ? 1.0f : 0.85f);
+    e.kind = PitchKind::Chord;
+    if (s == 0 || h < 0.5f) { e.value = 0; e.octave = 0; }     // root
+    else if (h < 0.8f) { e.value = 2; e.octave = 0; }         // fifth
+    else { e.value = 0; e.octave = 1; }                       // octave up
     c.add(e);
   }
 }
@@ -228,7 +215,7 @@ static void genBass(const Style& st, const Features& f, Rng& rng, Clip& c, bool 
   c.type = riff ? ClipType::BassRiff : ClipType::Bass;
   c.baseNote = 36;
   c.rangeLow = -3; c.rangeHigh = 10;
-  if (st.jazzFeel && !riff) { genWalkingBass(f, rng, c); return; }
+  if (st.dnbFeel && !riff) { genDnbBass(f, rng, c); return; }
 
   uint16_t hits = (uint16_t)(f.peaks | f.valleys | 1u);
   if (popcount16(hits) < 3) {
@@ -307,8 +294,8 @@ static void genUpper(const Style& st, const Features& f, Rng& rng, Clip& c)
   switch (kind) {
   case UpperKind::Pad: {
     c.type = ClipType::Pad;
-    int inv = st.jazzFeel ? 0 : clampv((int)(f.meanHeight * 3.0f), 0, 2);
-    int voices = (st.jazzFeel || f.vspan > 0.5f) ? 4 : 3;
+    int inv = clampv((int)(f.meanHeight * 3.0f), 0, 2);
+    int voices = f.vspan > 0.5f ? 4 : 3;
     float first = 0, second = 0;
     for (int s = 0; s < 8; ++s) { first += f.density[s]; second += f.density[s + 8]; }
     bool split = f.fill > 0.5f && second > first * 1.2f;
@@ -317,7 +304,7 @@ static void genUpper(const Style& st, const Features& f, Rng& rng, Clip& c)
         Event e;
         e.step = (uint8_t)(half * 8); e.len = split ? 8 : 16;
         e.vel = vel8(70.0f + 20.0f * f.speed[half * 8]);
-        e.prob = 255; e.kind = PitchKind::Chord; e.value = (int8_t)(inv + v); e.octave = st.jazzFeel ? 0 : -1;
+        e.prob = 255; e.kind = PitchKind::Chord; e.value = (int8_t)(inv + v); e.octave = -1;
         c.add(e);
       }
     }
@@ -326,7 +313,7 @@ static void genUpper(const Style& st, const Features& f, Rng& rng, Clip& c)
   case UpperKind::Arp: {
     c.type = ClipType::Arp;
     float avgDensity = 0; for (float d : f.density) { avgDensity += d; } avgDensity /= kSteps;
-    bool sixteenth = f.fill > 0.6f && avgDensity > 0.35f && !st.jazzFeel;
+    bool sixteenth = f.fill > 0.6f && avgDensity > 0.35f;
     int top = f.vspan > 0.5f ? 6 : 3;     // chord tone indices 0..top, up and down
     int seq[16]; int n = 0;
     for (int i = 0; i <= top; ++i) { seq[n++] = i; }
@@ -357,7 +344,6 @@ static void genUpper(const Style& st, const Features& f, Rng& rng, Clip& c)
       if (!f.occupied[s] && !(f.onsetBoost[s] > 0.05f && rng.chance(f.onsetBoost[s]))) { ++s; continue; }
       int next = s + 1;
       while (next < kSteps && !f.occupied[next]) { ++next; }
-      if (st.jazzFeel && (s & 1)) { ++s; continue; }   // jazz: swung 8ths
       // very dense drawings: thin to 8ths on weak positions
       if (f.fill > 0.75f && (s & 1) && !place(rng, 0.5f, st.randomness)) { ++s; continue; }
       Event e;
@@ -376,28 +362,6 @@ static void genUpper(const Style& st, const Features& f, Rng& rng, Clip& c)
   }
   case UpperKind::Comp: {
     c.type = ClipType::Comp;
-    if (st.jazzFeel) {
-      // comping: short rootless chords on the Charleston (1, and of 2) and
-      // the drawing's peaks moved to 8ths, at most four hits
-      uint16_t hits = (uint16_t)((1u << 0) | (1u << 6));
-      for (int s = 0; s < kSteps; ++s) { if (f.peaks & (1u << s)) { hits |= (uint16_t)(1u << (s & ~1)); } }
-      if (f.jagged > 0.4f) { hits |= (uint16_t)(1u << 14); }
-      int n = 0;
-      for (int s = 0; s < kSteps; ++s) {
-        if (!(hits & (1u << s))) { continue; }
-        if (++n > 4) { break; }
-        const bool off = (s % 4) == 2;
-        for (int v = 0; v < 4; ++v) {
-          Event e;
-          e.step = (uint8_t)s; e.len = off ? 1 : 2;
-          e.vel = vel8((off ? 82.0f : 70.0f) + 25.0f * f.speed[s]);
-          e.prob = prob8(s == 0 || s == 6 ? 1.0f : 0.8f);
-          e.kind = PitchKind::Chord; e.value = (int8_t)v; e.octave = 0;
-          c.add(e);
-        }
-      }
-      break;
-    }
     uint16_t hits = f.peaks;
     if (popcount16(hits) < 2) {
       for (int s = 0; s < kSteps; ++s) { if (f.occupied[s] && f.density[s] > 0.7f) { hits |= (uint16_t)(1u << s); } }
@@ -430,7 +394,6 @@ static void genUpper(const Style& st, const Features& f, Rng& rng, Clip& c)
       for (int s = 0; s < kSteps && placed < shots; ++s) {
         bool ok = pass == 0 ? (f.peaks & (1u << s)) != 0 : f.occupied[s];
         if (!ok) { continue; }
-        if (st.jazzFeel && (s & 1)) { continue; }
         bool dup = false;
         for (int i = 0; i < c.count; ++i) { if (c.ev[i].step == s) { dup = true; } }
         if (dup) { continue; }
