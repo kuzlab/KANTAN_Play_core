@@ -586,38 +586,67 @@ static void pollStatus()
 // ---------------------------------------------------------- solo dancers
 // While a solo plays, an ASCII-art figure dances in the middle of the
 // screen: a new pose on every beat and a hop on every off-beat. Which
-// figure comes out is random per solo.
-static constexpr int kDanceFrames = 4, kDanceLines = 4;
-static constexpr int kDanceCharW = 12, kDanceCharH = 16;   // Font0 at size 2
-static constexpr int kDanceW = 10 * kDanceCharW, kDanceHop = 8;
-static constexpr int kDanceH = kDanceLines * kDanceCharH + kDanceHop;
-static constexpr int kDanceX = (lm::kCanvasW - kDanceW) / 2, kDanceY = (lm::kCanvasH - kDanceH) / 2 + 10;
+// figure comes out is random per solo (never the same one twice in a row).
+// The Japanese text-board figures (Mona, Giko, Shobon, "kita", the dancing
+// one) use the monospaced IPA Gothic 16 px, where full-width characters are
+// 16 px and half-width ones 8 px; their spacing is laid out for that grid.
+static constexpr int kDanceFrames = 4, kDanceLines = 5;
+static constexpr int kDanceW = lm::kCanvasW, kDanceHop = 8;
+static constexpr int kDanceH = kDanceLines * 16 + kDanceHop;
+static constexpr int kDanceX = 0, kDanceY = (lm::kCanvasH - kDanceH) / 2 + 10;
 
-static const char* const kDancers[][kDanceFrames][kDanceLines] = {
-  { // stick figure
-    { " \\o/", "  |", " / \\", nullptr },
-    { "  o", " /|\\", " / \\", nullptr },
-    { " \\o", "  |\\", " / >", nullptr },
-    { "  o/", " /|", " < \\", nullptr },
-  },
-  { // cat
+struct Dancer {
+  const lgfx::IFont* font;
+  int size;
+  const char* f[kDanceFrames][kDanceLines];
+};
+
+static const Dancer kDancers[] = {
+  { &fonts::Font0, 2, {   // stick figure
+    { " \\o/", "  |", " / \\" },
+    { "  o", " /|\\", " / \\" },
+    { " \\o", "  |\\", " / >" },
+    { "  o/", " /|", " < \\" } } },
+  { &fonts::Font0, 2, {   // cat
     { "  /\\_/\\", " ( ^.^ )", " /|   |\\", "  \"   \"" },
     { "  /\\_/\\", "\\( ^o^ )/", "  |   |", "  \"   \"" },
     { "  /\\_/\\", " ( ^_^ )", " /|   |\\", "  \"   \"" },
-    { "  /\\_/\\", "\\( >o< )/", "  |   |", " \"     \"" },
-  },
-  { // robot
+    { "  /\\_/\\", "\\( >o< )/", "  |   |", " \"     \"" } } },
+  { &fonts::Font0, 2, {   // robot
     { "  [o_o]", " /|___|\\", "  |   |", "  d   b" },
     { "  [-_-]", " \\|___|/", "  |   |", " _d   b_" },
     { "  [o_o]", " /|___|/", "  |   |", "  d   b" },
-    { "  [^_^]", " \\|___|\\", "  |   |", "  d   b" },
-  },
-  { // two friends
-    { " o    o", "/|\\  /|\\", "/ \\  / \\", nullptr },
-    { "\\o/  \\o/", " |    |", "/ \\  / \\", nullptr },
-    { " o/  \\o", "/|    |\\", "/ >  < \\", nullptr },
-    { "\\o/  \\o/", " |    |", "< \\  / >", nullptr },
-  },
+    { "  [^_^]", " \\|___|\\", "  |   |", "  d   b" } } },
+  { &fonts::Font0, 2, {   // two friends
+    { " o    o", "/|\\  /|\\", "/ \\  / \\" },
+    { "\\o/  \\o/", " |    |", "/ \\  / \\" },
+    { " o/  \\o", "/|    |\\", "/ >  < \\" },
+    { "\\o/  \\o/", " |    |", "< \\  / >" } } },
+  { &fonts::lgfxJapanGothic_16, 1, {   // Mona
+    { "    ∧＿∧", " （ ´∀｀）", "   （    ）", "    | | |", "   (__)__)" },
+    { "    ∧＿∧", "＼( ´∀｀)／", "     |  |", "     |  |", "    ノ  ヽ" },
+    { "     ∧＿∧", "   ( ´∀｀)", "   ⊂    つ", "     ) ) )", "    (_(__)" },
+    { "    ∧＿∧", "ヽ( ´∀｀)ノ", "     |  |", "    く  >", "    ∪ ∪" } } },
+  { &fonts::lgfxJapanGothic_16, 1, {   // Giko
+    { "     ∧∧", "  (,,ﾟДﾟ)", "  /   つ", " 〜(＿__ﾉ" },
+    { "     ∧∧", " ﾍ(,,ﾟДﾟ)ﾉ", "    |  |", "    ﾉ  ﾍ" },
+    { "   ∧∧", "  (ﾟДﾟ,,)", "  ⊂   ヽ", "   (__ﾉ〜" },
+    { "      ∧∧", " ヽ(,,ﾟДﾟ)ﾉ", "     ||", "    ﾉ ヽ" } } },
+  { &fonts::lgfxJapanGothic_16, 1, {   // Shobon
+    { "  (´・ω・｀)", "    ⊂    ⊃", "      ) ) )" },
+    { "ヽ(´・ω・｀)ノ", "      |  |", "      ﾉ  ﾍ" },
+    { "  (´・ω・｀)", "    /    つ", "     し  J" },
+    { "＼(´・ω・｀)／", "      |  |", "      <  >" } } },
+  { &fonts::lgfxJapanGothic_16, 1, {   // "kita": the face turns round
+    { "ｷﾀ━━━(ﾟ∀ﾟ)━━━!!" },
+    { "ｷﾀ━━━( ﾟ∀)━━━!!" },
+    { "ｷﾀ━━━(    )━━━!!" },
+    { "ｷﾀ━━━(∀ﾟ )━━━!!" } } },
+  { &fonts::lgfxJapanGothic_16, 2, {   // the dancing one
+    { "┏(・o･)┛" },
+    { "┗( ･o･)┓" },
+    { "┏(    )┛" },
+    { "┗(･o･ )┓" } } },
 };
 static constexpr int kDancerCount = sizeof(kDancers) / sizeof(kDancers[0]);
 
@@ -654,17 +683,26 @@ static void updateDancer()
     dance.setColorDepth(16);
     if (!dance.createSprite(kDanceW, kDanceH)) { return; }
   }
-  const char* const* lines = kDancers[dancer][frame];
-  int maxLen = 0;
-  for (int i = 0; i < kDanceLines; ++i) { if (lines[i]) { int l = (int)strlen(lines[i]); if (l > maxLen) { maxLen = l; } } }
-  const int x0 = (kDanceW - maxLen * kDanceCharW) / 2;
+  const Dancer& d = kDancers[dancer];
   dance.fillSprite(TFT_BLACK);
-  dance.setFont(&fonts::Font0);
-  dance.setTextSize(2);
+  dance.setFont(d.font);
+  dance.setTextSize(d.size);
   dance.setTextDatum(top_left);
   dance.setTextColor(strokeColor(solo));
-  for (int i = 0; i < kDanceLines; ++i) {
-    if (lines[i]) { dance.drawString(lines[i], x0, hop + i * kDanceCharH); }
+  // one left edge for all poses, so the figure does not jump sideways
+  int maxW = 0, maxLines = 0;
+  for (int f = 0; f < kDanceFrames; ++f) {
+    for (int i = 0; i < kDanceLines && d.f[f][i]; ++i) {
+      int w = dance.textWidth(d.f[f][i]);
+      if (w > maxW) { maxW = w; }
+      if (i + 1 > maxLines) { maxLines = i + 1; }
+    }
+  }
+  const int lh = dance.fontHeight();
+  const int x0 = (kDanceW - maxW) / 2;
+  const int y0 = (kDanceH - kDanceHop - maxLines * lh) / 2;
+  for (int i = 0; i < kDanceLines && d.f[frame][i]; ++i) {
+    dance.drawString(d.f[frame][i], x0, y0 + hop + i * lh);
   }
   dance.pushSprite(kDanceX, kDanceY);
 }
