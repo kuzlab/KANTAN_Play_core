@@ -16,7 +16,9 @@
 #include <esp_timer.h>
 #include <nvs_flash.h>
 #include <nvs.h>
+#include <esp_random.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "../common_define.hpp"
 #include "../system_registry.hpp"
@@ -245,6 +247,9 @@ static void showMusicOverlay()
   showOverlay(key, prog, bpm);
 }
 
+static void clearedBottom();
+static void statusStyle(int s);
+
 static void clearCanvas()
 {
   // short fade, then clear
@@ -256,6 +261,7 @@ static void clearCanvas()
   ui.overlayShown = false;
   ui.meterShown = false;
   ui.volBarShown = false;
+  clearedBottom();
 }
 
 // ------------------------------------------------------------ persistence
@@ -424,6 +430,7 @@ static void handleButtons(uint32_t now)
       ui.bpm = lm::style(i).bpm;
       ui.prog = 0;
       post(lm::Cmd::SetStyle, -1, i);
+      statusStyle(i);
       rebuildAll();          // each style plays its own variation of every slot
       markSettingsDirty();
       showMusicOverlay();
@@ -449,7 +456,7 @@ static void handleButtons(uint32_t now)
 
 // Volume bar along the bottom edge, shown while the volume dial turns and
 // for a second after it stops (it covers the mic meter meanwhile).
-static constexpr int kVolBarH = 14, kVolBarY = lm::kCanvasH - kVolBarH;
+static constexpr int kVolBarH = 16, kVolBarY = lm::kCanvasH - kVolBarH;
 static constexpr uint32_t kVolBarMs = 1000;
 
 static void drawVolumeBar()
@@ -467,6 +474,199 @@ static void drawVolumeBar()
   if (fw > 0) { M5.Display.fillRect(x0 + 1, kVolBarY + 4, fw, kVolBarH - 8, M5.Display.color888(255, 255, 255)); }
   ui.volBarShown = true;
   ui.volBarUntil = millis() + kVolBarMs;
+}
+
+// Status line along the bottom edge: short English notes of what just
+// changed (a clip turned on or off at the bar head, the style, start/stop).
+// Notes that come close together share the line; all of them go away
+// kStatusMs after the last one. One note is centred; several are packed
+// from the left, in a smaller font and shorter wording if they would not fit.
+// The volume bar wins over it, and it wins over the mic meter.
+static constexpr int kStatusH = kVolBarH, kStatusY = kVolBarY;   // the same strip
+static constexpr uint32_t kStatusMs = 1500;
+
+struct StatusLine {
+  uint16_t on = 0, off = 0;   // clips turned on / off
+  int      style = -1;        // style changed to
+  int      transport = 0;     // 1 PLAY, -1 STOP
+  uint32_t until = 0;
+  bool     active = false;    // notes are being collected / shown
+  bool     dirty = false;     // needs drawing
+  bool     shown = false;     // something is on the screen
+  uint16_t lastPlaying = 0;
+  bool     lastRunning = false;
+};
+static StatusLine status;
+
+static void statusTouch()
+{
+  if (!status.active) { status.on = status.off = 0; status.style = -1; status.transport = 0; }
+  status.active = true;
+  status.dirty = true;
+  status.until = millis() + kStatusMs;
+}
+
+static void statusClip(int slot, bool on)
+{
+  statusTouch();
+  const uint16_t m = (uint16_t)(1u << slot);
+  if (on) { status.on |= m; status.off &= ~m; } else { status.off |= m; status.on &= ~m; }
+}
+
+static void statusStyle(int s) { statusTouch(); status.style = s; }
+static void statusTransport(bool run) { statusTouch(); status.transport = run ? 1 : -1; }
+
+// "1,3,7"
+static void slotList(uint16_t mask, char* out, size_t n)
+{
+  size_t len = 0;
+  out[0] = 0;
+  for (int s = 0; s < lm::kSlots && len + 4 < n; ++s) {
+    if (mask & (1u << s)) { len += snprintf(out + len, n - len, len ? ",%d" : "%d", s + 1); }
+  }
+}
+
+// Builds the notes; short = without the "CLIP"/"STYLE" words.
+static int statusItems(char items[4][48], bool shortForm)
+{
+  int n = 0;
+  char list[40];
+  if (status.on)  { slotList(status.on, list, sizeof(list));  snprintf(items[n++], 48, shortForm ? "%s ON" : "CLIP %s ON", list); }
+  if (status.off) { slotList(status.off, list, sizeof(list)); snprintf(items[n++], 48, shortForm ? "%s OFF" : "CLIP %s OFF", list); }
+  if (status.style >= 0) { snprintf(items[n++], 48, shortForm ? "%s" : "STYLE %s", lm::style(status.style).name); }
+  if (status.transport) { snprintf(items[n++], 48, "%s", status.transport > 0 ? "PLAY" : "STOP"); }
+  return n;
+}
+
+static void drawStatus()
+{
+  char items[4][48];
+  struct Try { bool shortForm; const lgfx::IFont* font; int gap; };
+  const Try tries[] = { { false, &fonts::Font2, 14 }, { false, &fonts::Font0, 10 },
+                        { true,  &fonts::Font2, 12 }, { true,  &fonts::Font0, 8 } };
+  int n = 0, total = 0;
+  const Try* use = &tries[3];
+  for (const Try& t : tries) {
+    n = statusItems(items, t.shortForm);
+    M5.Display.setFont(t.font);
+    M5.Display.setTextSize(1);
+    total = 0;
+    for (int i = 0; i < n; ++i) { total += M5.Display.textWidth(items[i]) + (i ? t.gap : 0); }
+    use = &t;
+    if (total <= lm::kCanvasW - 8) { break; }
+  }
+  M5.Display.fillRect(0, kStatusY, lm::kCanvasW, kStatusH, TFT_BLACK);
+  M5.Display.setTextDatum(middle_left);
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  int x = (n == 1) ? (lm::kCanvasW - total) / 2 : 4;   // one note centred, several from the left
+  if (x < 4) { x = 4; }
+  const uint32_t colOn = M5.Display.color888(120, 255, 140), colOff = M5.Display.color888(150, 150, 150);
+  for (int i = 0; i < n; ++i) {
+    const bool isOff = strstr(items[i], "OFF") != nullptr, isOn = !isOff && strstr(items[i], " ON") != nullptr;
+    M5.Display.setTextColor(isOn ? colOn : (isOff ? colOff : TFT_WHITE), TFT_BLACK);
+    M5.Display.drawString(items[i], x, kStatusY + kStatusH / 2);
+    x += M5.Display.textWidth(items[i]) + use->gap;
+  }
+  status.shown = true;
+}
+
+// Watches the engine for what actually changed (clips switch at the bar head).
+static void pollStatus()
+{
+  const uint16_t p = engine.playingMask();
+  const uint16_t diff = p ^ status.lastPlaying;
+  for (int s = 0; s < lm::kSlots; ++s) {
+    if (diff & (1u << s)) { statusClip(s, (p >> s) & 1); }
+  }
+  status.lastPlaying = p;
+  const bool run = engine.running();
+  if (run != status.lastRunning) { statusTransport(run); status.lastRunning = run; }
+}
+
+// ---------------------------------------------------------- solo dancers
+// While a solo plays, an ASCII-art figure dances in the middle of the
+// screen: a new pose on every beat and a hop on every off-beat. Which
+// figure comes out is random per solo.
+static constexpr int kDanceFrames = 4, kDanceLines = 4;
+static constexpr int kDanceCharW = 12, kDanceCharH = 16;   // Font0 at size 2
+static constexpr int kDanceW = 10 * kDanceCharW, kDanceHop = 8;
+static constexpr int kDanceH = kDanceLines * kDanceCharH + kDanceHop;
+static constexpr int kDanceX = (lm::kCanvasW - kDanceW) / 2, kDanceY = (lm::kCanvasH - kDanceH) / 2 + 10;
+
+static const char* const kDancers[][kDanceFrames][kDanceLines] = {
+  { // stick figure
+    { " \\o/", "  |", " / \\", nullptr },
+    { "  o", " /|\\", " / \\", nullptr },
+    { " \\o", "  |\\", " / >", nullptr },
+    { "  o/", " /|", " < \\", nullptr },
+  },
+  { // cat
+    { "  /\\_/\\", " ( ^.^ )", " /|   |\\", "  \"   \"" },
+    { "  /\\_/\\", "\\( ^o^ )/", "  |   |", "  \"   \"" },
+    { "  /\\_/\\", " ( ^_^ )", " /|   |\\", "  \"   \"" },
+    { "  /\\_/\\", "\\( >o< )/", "  |   |", " \"     \"" },
+  },
+  { // robot
+    { "  [o_o]", " /|___|\\", "  |   |", "  d   b" },
+    { "  [-_-]", " \\|___|/", "  |   |", " _d   b_" },
+    { "  [o_o]", " /|___|/", "  |   |", "  d   b" },
+    { "  [^_^]", " \\|___|\\", "  |   |", "  d   b" },
+  },
+  { // two friends
+    { " o    o", "/|\\  /|\\", "/ \\  / \\", nullptr },
+    { "\\o/  \\o/", " |    |", "/ \\  / \\", nullptr },
+    { " o/  \\o", "/|    |\\", "/ >  < \\", nullptr },
+    { "\\o/  \\o/", " |    |", "< \\  / >", nullptr },
+  },
+};
+static constexpr int kDancerCount = sizeof(kDancers) / sizeof(kDancers[0]);
+
+static M5Canvas dance(&M5.Display);
+static int danceSlot = -1, dancer = 0, lastDanceKey = -1;
+static lm::Rng danceRng(0);
+
+static void updateDancer()
+{
+  const int solo = engine.running() ? engine.soloSlot() : -1;
+  if (solo != danceSlot) {
+    if (danceSlot >= 0) {
+      // the solo ended: take the figure away and give the strokes back
+      M5.Display.fillRect(kDanceX, kDanceY, kDanceW, kDanceH, TFT_BLACK);
+      redrawStrokes();
+    }
+    danceSlot = solo;
+    if (solo < 0) { return; }
+    if (danceRng.s == 0x9E3779B9u) { danceRng = lm::Rng(esp_random()); }
+    int d = danceRng.range(kDancerCount);
+    if (kDancerCount > 1 && d == dancer) { d = (d + 1 + danceRng.range(kDancerCount - 1)) % kDancerCount; }
+    dancer = d;
+    lastDanceKey = -1;
+  }
+  if (solo < 0) { return; }
+  const uint32_t tick = engine.tickInBar();
+  const int beat = (int)(engine.barCount() * 4 + tick / lm::kPPQN);
+  const int frame = beat % kDanceFrames;
+  const int hop = (tick % lm::kPPQN) < (uint32_t)(lm::kPPQN / 2) ? 0 : kDanceHop;   // up on the beat
+  const int key = frame * 2 + (hop ? 1 : 0);
+  if (key == lastDanceKey) { return; }
+  lastDanceKey = key;
+  if (!dance.getBuffer()) {
+    dance.setColorDepth(16);
+    if (!dance.createSprite(kDanceW, kDanceH)) { return; }
+  }
+  const char* const* lines = kDancers[dancer][frame];
+  int maxLen = 0;
+  for (int i = 0; i < kDanceLines; ++i) { if (lines[i]) { int l = (int)strlen(lines[i]); if (l > maxLen) { maxLen = l; } } }
+  const int x0 = (kDanceW - maxLen * kDanceCharW) / 2;
+  dance.fillSprite(TFT_BLACK);
+  dance.setFont(&fonts::Font0);
+  dance.setTextSize(2);
+  dance.setTextDatum(top_left);
+  dance.setTextColor(strokeColor(solo));
+  for (int i = 0; i < kDanceLines; ++i) {
+    if (lines[i]) { dance.drawString(lines[i], x0, hop + i * kDanceCharH); }
+  }
+  dance.pushSprite(kDanceX, kDanceY);
 }
 
 static void handleEncoders()
@@ -703,11 +903,25 @@ static void updateScreen(uint32_t now)
   if (ui.volBarShown && (int32_t)(now - ui.volBarUntil) >= 0) {
     ui.volBarShown = false;
     ui.meterShown = false;     // the mic meter comes back with its label
-    M5.Display.fillRect(0, kVolBarY, lm::kCanvasW, kVolBarH, TFT_BLACK);
+    M5.Display.fillRect(0, kStatusY, lm::kCanvasW, kStatusH, TFT_BLACK);
+    if (status.active) { status.dirty = true; }
     redrawStrokes();
+  }
+  if (status.active && (int32_t)(now - status.until) >= 0) {
+    status.active = false;
+    status.dirty = false;
+    if (status.shown && !ui.volBarShown) {
+      M5.Display.fillRect(0, kStatusY, lm::kCanvasW, kStatusH, TFT_BLACK);
+      ui.meterShown = false;
+      redrawStrokes();
+    }
+    status.shown = false;
   }
   if (ui.volBarShown) {
     // the volume bar covers the bottom edge
+    status.shown = false;
+  } else if (status.active) {
+    if (status.dirty) { status.dirty = false; ui.meterShown = false; drawStatus(); }
   } else if (ui.micMix > 0 && now - ui.lastMeterMs >= 50) {
     ui.lastMeterMs = now;
     // mic input level, shown only while the mic is mixed in
@@ -728,6 +942,14 @@ static void updateScreen(uint32_t now)
   }
 }
 
+static void clearedBottom()
+{
+  // the whole screen was cleared: draw the status line and the dancer again
+  status.shown = false;
+  if (status.active) { status.dirty = true; }
+  lastDanceKey = -1;
+}
+
 static void ui_func(void*)
 {
   M5.Display.fillScreen(TFT_BLACK);
@@ -739,9 +961,11 @@ static void ui_func(void*)
     handleEncoders();
     handleTouch(now);
     updateLeds(now);
+    pollStatus();
     updateScreen(now);
     updatePie(now);
     updateRandPie(now);
+    updateDancer();
     saveStore(now);
     lm::Clip* old;
     while (engine.takeFreed(old)) { delete old; }
