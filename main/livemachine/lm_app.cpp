@@ -219,21 +219,43 @@ static void redrawStrokes(int dim = 0)
   invalidatePies();
 }
 
-// The display is portrait (240 x 320). The overlay sits at the top, between
-// the countdown pie (top left) and the randomness pie (top right).
+// The display is portrait (240 x 320). The overlay sits at the top, right
+// aligned: its first line between the countdown pie (top left) and the
+// randomness pie (top right), the next lines below the pies, where they may
+// run further left. Font4 (26 px); a line too long for its room is drawn
+// narrower to fit.
 static constexpr int kPieSize = 30;
-static constexpr int kOverlayX = kPieSize + 2, kOverlayW = lm::kCanvasW - 2 * kOverlayX, kOverlayH = 54;
+static constexpr int kOverlayX = kPieSize + 2, kOverlayW = lm::kCanvasW - 2 * kOverlayX;
+static constexpr int kOverlayLineH = 28, kOverlayH = 3 * kOverlayLineH + 2;
 static constexpr int kOverlayTextX = kOverlayX + kOverlayW - 2;
+
+static void clearOverlay()
+{
+  M5.Display.fillRect(kOverlayX, 0, kOverlayW, kPieSize, TFT_BLACK);
+  M5.Display.fillRect(0, kPieSize, lm::kCanvasW, kOverlayH - kPieSize, TFT_BLACK);
+}
+
+// Sets a text size that makes `text` at most `room` px wide (never larger than 1).
+static void fitText(const char* text, int room)
+{
+  M5.Display.setTextSize(1);
+  const int w = M5.Display.textWidth(text);
+  if (w > room) { M5.Display.setTextSize((float)room / (float)w, 1.0f); }
+}
 
 static void showOverlay(const char* l1, const char* l2 = nullptr, const char* l3 = nullptr)
 {
-  M5.Display.fillRect(kOverlayX, 0, kOverlayW, kOverlayH, TFT_BLACK);
-  M5.Display.setFont(&fonts::Font2);
-  M5.Display.setTextSize(1);
+  clearOverlay();
+  M5.Display.setFont(&fonts::Font4);
   M5.Display.setTextDatum(top_right);
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
   const char* lines[3] = { l1, l2, l3 };
-  for (int i = 0; i < 3; ++i) { if (lines[i]) { M5.Display.drawString(lines[i], kOverlayTextX, 2 + i * 17); } }
+  for (int i = 0; i < 3; ++i) {
+    if (!lines[i]) { continue; }
+    fitText(lines[i], i == 0 ? kOverlayTextX - kOverlayX : kOverlayTextX - 4);
+    M5.Display.drawString(lines[i], kOverlayTextX, 2 + i * kOverlayLineH);
+  }
+  M5.Display.setTextSize(1);
   ui.overlayUntil = millis() + kOverlayMs;
   ui.overlayShown = true;
   ui.overlaySticky = false;
@@ -471,22 +493,22 @@ static void handleButtons(uint32_t now)
 
 // Volume bar along the bottom edge, shown while the volume dial turns and
 // for a second after it stops (it covers the mic meter meanwhile).
-static constexpr int kVolBarH = 16, kVolBarY = lm::kCanvasH - kVolBarH;
+static constexpr int kVolBarH = 26, kVolBarY = lm::kCanvasH - kVolBarH;
 static constexpr uint32_t kVolBarMs = 1000;
 
 static void drawVolumeBar()
 {
-  const int x0 = 52, w = lm::kCanvasW - x0 - 6;
+  const int x0 = 108, w = lm::kCanvasW - x0 - 6;
   M5.Display.fillRect(0, kVolBarY, lm::kCanvasW, kVolBarH, TFT_BLACK);
-  M5.Display.setFont(&fonts::Font0);
+  M5.Display.setFont(&fonts::Font4);
   M5.Display.setTextSize(1);
   M5.Display.setTextDatum(middle_left);
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
   char s[12]; snprintf(s, sizeof(s), "VOL %d", ui.volume);
   M5.Display.drawString(s, 4, kVolBarY + kVolBarH / 2);
-  M5.Display.drawRect(x0, kVolBarY + 3, w, kVolBarH - 6, M5.Display.color888(110, 110, 110));
+  M5.Display.drawRect(x0, kVolBarY + 6, w, kVolBarH - 12, M5.Display.color888(110, 110, 110));
   const int fw = (w - 2) * ui.volume / 100;
-  if (fw > 0) { M5.Display.fillRect(x0 + 1, kVolBarY + 4, fw, kVolBarH - 8, M5.Display.color888(255, 255, 255)); }
+  if (fw > 0) { M5.Display.fillRect(x0 + 1, kVolBarY + 7, fw, kVolBarH - 14, M5.Display.color888(255, 255, 255)); }
   ui.volBarShown = true;
   ui.volBarUntil = millis() + kVolBarMs;
 }
@@ -557,8 +579,9 @@ static void drawStatus()
 {
   char items[4][48];
   struct Try { bool shortForm; const lgfx::IFont* font; int gap; };
-  const Try tries[] = { { false, &fonts::Font2, 14 }, { false, &fonts::Font0, 10 },
-                        { true,  &fonts::Font2, 12 }, { true,  &fonts::Font0, 8 } };
+  // as large as fits: Font4 (26 px), then the short wording, then Font2 (16 px)
+  const Try tries[] = { { false, &fonts::Font4, 16 }, { true, &fonts::Font4, 14 },
+                        { true,  &fonts::Font2, 12 }, { true, &fonts::Font0, 8 } };
   int n = 0, total = 0;
   const Try* use = &tries[3];
   for (const Try& t : tries) {
@@ -756,7 +779,7 @@ static void updateLeds(uint32_t now)
   }
 }
 
-static constexpr int kMeterX = 44, kMeterW = 80;
+static constexpr int kMeterX = 64, kMeterW = 100, kMeterH = 20;
 
 // Countdown pie, top left. The wedge is what is left of the bar and shrinks
 // to nothing at the next bar head, where queued changes take effect. It is
@@ -826,7 +849,7 @@ static void updateScreen(uint32_t now)
 {
   if (ui.overlayShown && !ui.overlaySticky && (int32_t)(now - ui.overlayUntil) >= 0) {
     ui.overlayShown = false;
-    M5.Display.fillRect(kOverlayX, 0, kOverlayW, kOverlayH, TFT_BLACK);
+    clearOverlay();
     redrawStrokes();
     if (ui.soloHeld >= 0) { showSoloOverlay(); }   // back to the solo note
   }
@@ -857,18 +880,18 @@ static void updateScreen(uint32_t now)
     // mic input level, shown only while the mic is mixed in
     int w = (int)(mic.level() * kMeterW);
     if (!ui.meterShown) {
-      M5.Display.setFont(&fonts::Font0);
+      M5.Display.setFont(&fonts::Font2);
       M5.Display.setTextSize(1);
       M5.Display.setTextDatum(bottom_left);
       M5.Display.setTextColor(M5.Display.color888(80, 255, 120), TFT_BLACK);
       M5.Display.drawString("MIC IN", 4, lm::kCanvasH - 2);
     }
-    M5.Display.fillRect(kMeterX, lm::kCanvasH - 8, kMeterW, 5, M5.Display.color888(40, 40, 40));
-    M5.Display.fillRect(kMeterX, lm::kCanvasH - 8, w, 5, M5.Display.color888(80, 255, 120));
+    M5.Display.fillRect(kMeterX, lm::kCanvasH - 12, kMeterW, 8, M5.Display.color888(40, 40, 40));
+    M5.Display.fillRect(kMeterX, lm::kCanvasH - 12, w, 8, M5.Display.color888(80, 255, 120));
     ui.meterShown = true;
   } else if (ui.micMix == 0 && ui.meterShown) {
     ui.meterShown = false;
-    M5.Display.fillRect(0, lm::kCanvasH - 12, kMeterX + kMeterW, 12, TFT_BLACK);
+    M5.Display.fillRect(0, lm::kCanvasH - kMeterH, kMeterX + kMeterW, kMeterH, TFT_BLACK);
   }
 }
 
