@@ -162,10 +162,12 @@ struct UiState {
 
   lm::Drawing drawing;
   bool     touching = false;
+  uint32_t lastDrawMs = 0;          // when the last point was added
   int      lastX = 0, lastY = 0;
 
   uint32_t overlayUntil = 0;
   bool     overlayShown = false;
+  char     overlayText[3][40] = {};
   bool     overlaySticky = false;   // stays until taken away (the solo note)
   int      soloHeld = -1;           // slot whose button holds a solo
   uint32_t ledCache[kp::def::hw::max_rgb_led] = {};
@@ -205,18 +207,22 @@ static uint32_t strokeColor(int slot, int dim = 0)
   return M5.Display.color888(c[0] >> dim, c[1] >> dim, c[2] >> dim);
 }
 
-static void redrawStrokes(int dim = 0)
+static void paintStrokes(uint32_t col, float width, int dotR)
 {
   const lm::Drawing& d = ui.drawing;
-  uint32_t col = strokeColor(ui.selected, dim);
   for (int s = 0; s < d.nstrokes; ++s) {
     int b = d.strokeStart[s];
     int e = (s + 1 < d.nstrokes) ? d.strokeStart[s + 1] : d.npts;
-    if (e - b == 1) { M5.Display.fillCircle(d.pts[b].x, d.pts[b].y, 3, col); }
+    if (e - b == 1) { M5.Display.fillCircle(d.pts[b].x, d.pts[b].y, dotR, col); }
     for (int i = b + 1; i < e; ++i) {
-      M5.Display.drawWideLine(d.pts[i - 1].x, d.pts[i - 1].y, d.pts[i].x, d.pts[i].y, 2.5f, col);
+      M5.Display.drawWideLine(d.pts[i - 1].x, d.pts[i - 1].y, d.pts[i].x, d.pts[i].y, width, col);
     }
   }
+}
+
+static void redrawStrokes(int dim = 0)
+{
+  paintStrokes(strokeColor(ui.selected, dim), 2.5f, 3);
   invalidatePies();
 }
 
@@ -244,19 +250,28 @@ static void fitText(const char* text, int room)
   if (w > room) { M5.Display.setTextSize((float)room / (float)w, 1.0f); }
 }
 
-static void showOverlay(const char* l1, const char* l2 = nullptr, const char* l3 = nullptr)
+// draws the overlay's text (kept in ui, so it can be drawn again)
+static void drawOverlayText()
 {
   clearOverlay();
   M5.Display.setFont(&fonts::Font4);
   M5.Display.setTextDatum(top_right);
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
-  const char* lines[3] = { l1, l2, l3 };
   for (int i = 0; i < 3; ++i) {
-    if (!lines[i]) { continue; }
-    fitText(lines[i], i == 0 ? kOverlayTextX - kOverlayX : kOverlayTextX - 4);
-    M5.Display.drawString(lines[i], kOverlayTextX, 2 + i * kOverlayLineH);
+    if (!ui.overlayText[i][0]) { continue; }
+    fitText(ui.overlayText[i], i == 0 ? kOverlayTextX - kOverlayX : kOverlayTextX - 4);
+    M5.Display.drawString(ui.overlayText[i], kOverlayTextX, 2 + i * kOverlayLineH);
   }
   M5.Display.setTextSize(1);
+}
+
+static void showOverlay(const char* l1, const char* l2 = nullptr, const char* l3 = nullptr)
+{
+  const char* lines[3] = { l1, l2, l3 };
+  for (int i = 0; i < 3; ++i) {
+    snprintf(ui.overlayText[i], sizeof(ui.overlayText[i]), "%s", lines[i] ? lines[i] : "");
+  }
+  drawOverlayText();
   ui.overlayUntil = millis() + kOverlayMs;
   ui.overlayShown = true;
   ui.overlaySticky = false;
@@ -690,9 +705,11 @@ static void handleTouch(uint32_t now)
     ui.touching = true;
     ui.drawing.beginStroke();
     ui.drawing.addPoint(x, y, now);
+    ui.lastDrawMs = now;
     M5.Display.fillCircle(x, y, 3, col);
   } else if (abs(x - ui.lastX) + abs(y - ui.lastY) >= 2) {
     ui.drawing.addPoint(x, y, now);
+    ui.lastDrawMs = now;
     M5.Display.drawWideLine(ui.lastX, ui.lastY, x, y, 2.5f, col);
   } else {
     return;
@@ -906,6 +923,29 @@ static void clearedBottom()
   if (ui.soloHeld >= 0) { showSoloOverlay(); }
 }
 
+// A drawing that is neither added to nor generated from for kDrawTimeoutMs
+// fades out (for a stroke drawn by mistake). Only the strokes are taken
+// away; the notes, pies and bars on the screen are drawn again.
+static constexpr uint32_t kDrawTimeoutMs = 3000;
+
+static void eraseDrawing()
+{
+  redrawStrokes(1); delay(45);
+  redrawStrokes(2); delay(45);
+  paintStrokes(TFT_BLACK, 4.5f, 4);   // a little wider than drawn, so no edge is left
+  ui.drawing.clear();
+  invalidatePies();
+  if (ui.overlayShown) { drawOverlayText(); }
+  if (ui.volBarShown) {
+    const uint32_t until = ui.volBarUntil;
+    drawVolumeBar();
+    ui.volBarUntil = until;
+  }
+  status.shown = false;
+  if (status.active) { status.dirty = true; }
+  ui.meterShown = false;              // the mic meter comes back with its label
+}
+
 static void ui_func(void*)
 {
   M5.Display.fillScreen(TFT_BLACK);
@@ -916,6 +956,7 @@ static void ui_func(void*)
     handleButtons(now);
     handleEncoders();
     handleTouch(now);
+    if (ui.drawing.npts > 0 && !ui.touching && now - ui.lastDrawMs >= kDrawTimeoutMs) { eraseDrawing(); }
     updateLeds(now);
     pollStatus();
     updateScreen(now);
