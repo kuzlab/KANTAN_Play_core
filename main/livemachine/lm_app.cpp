@@ -165,6 +165,8 @@ struct UiState {
 
   uint32_t overlayUntil = 0;
   bool     overlayShown = false;
+  bool     overlaySticky = false;   // stays until taken away (the solo note)
+  int      soloHeld = -1;           // slot whose button holds a solo
   uint32_t ledCache[kp::def::hw::max_rgb_led] = {};
   uint32_t lastLedMs = 0;
   uint32_t lastLedRefreshMs = 0;
@@ -234,6 +236,16 @@ static void showOverlay(const char* l1, const char* l2 = nullptr, const char* l3
   for (int i = 0; i < 3; ++i) { if (lines[i]) { M5.Display.drawString(lines[i], kOverlayTextX, 2 + i * 17); } }
   ui.overlayUntil = millis() + kOverlayMs;
   ui.overlayShown = true;
+  ui.overlaySticky = false;
+}
+
+// "SOLO n" stays up for as long as the button is held; another note shown
+// meanwhile gives way to it again when it times out.
+static void showSoloOverlay()
+{
+  char m[16]; snprintf(m, sizeof(m), "SOLO %d", ui.soloHeld + 1);
+  showOverlay(m);
+  ui.overlaySticky = true;
 }
 
 static void showMusicOverlay()
@@ -401,8 +413,8 @@ static void handleButtons(uint32_t now)
       if (engine.filledMask() & mask) {
         post(lm::Cmd::SoloStart, s);
         if (!engine.running()) { post(lm::Cmd::Start); }
-        char m[16]; snprintf(m, sizeof(m), "SOLO %d", s + 1);
-        showOverlay(m);
+        ui.soloHeld = s;
+        showSoloOverlay();
       } else {
         showOverlay("EMPTY SLOT");
       }
@@ -410,6 +422,10 @@ static void handleButtons(uint32_t now)
     if (released & mask) {
       if (ui.longFired[s]) {
         post(lm::Cmd::SoloStop, s);
+        if (ui.soloHeld == s) {
+          ui.soloHeld = -1;
+          if (ui.overlaySticky) { ui.overlaySticky = false; ui.overlayUntil = now; }   // goes away now
+        }
       } else {
         selectSlot(s);
         if (!ui.selectOnly[s] && (engine.filledMask() & mask)) {
@@ -808,10 +824,11 @@ static void updateRandPie(uint32_t now)
 
 static void updateScreen(uint32_t now)
 {
-  if (ui.overlayShown && (int32_t)(now - ui.overlayUntil) >= 0) {
+  if (ui.overlayShown && !ui.overlaySticky && (int32_t)(now - ui.overlayUntil) >= 0) {
     ui.overlayShown = false;
     M5.Display.fillRect(kOverlayX, 0, kOverlayW, kOverlayH, TFT_BLACK);
     redrawStrokes();
+    if (ui.soloHeld >= 0) { showSoloOverlay(); }   // back to the solo note
   }
   if (ui.volBarShown && (int32_t)(now - ui.volBarUntil) >= 0) {
     ui.volBarShown = false;
@@ -860,6 +877,7 @@ static void clearedBottom()
   // the whole screen was cleared: draw the status line again
   status.shown = false;
   if (status.active) { status.dirty = true; }
+  if (ui.soloHeld >= 0) { showSoloOverlay(); }
 }
 
 static void ui_func(void*)
