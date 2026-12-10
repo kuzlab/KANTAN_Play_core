@@ -16,7 +16,6 @@
 #include <esp_timer.h>
 #include <nvs_flash.h>
 #include <nvs.h>
-#include <esp_random.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -153,7 +152,6 @@ struct UiState {
   bool     encInit = false;
 
   int      leverDir = 0;
-  float    lever = 0;        // -1..1, as given to the engine
   uint32_t leverStartMs = 0;
 
   lm::Recipe  recipe[lm::kSlots];   // what each slot was made from
@@ -452,7 +450,6 @@ static void handleButtons(uint32_t now)
     float t = (now - ui.leverStartMs) / barMs;
     amount = dir * (0.5f + 0.5f * (t > 1.0f ? 1.0f : t));
   }
-  ui.lever = amount;
   engine.setLever(amount);
 }
 
@@ -583,197 +580,6 @@ static void pollStatus()
   status.lastPlaying = p;
   const bool run = engine.running();
   if (run != status.lastRunning) { statusTransport(run); status.lastRunning = run; }
-}
-
-// ---------------------------------------------------------- solo dancers
-// While a solo plays, a pixel-art figure for the soloing row dances in the
-// middle of the screen (ported from solo_dancers_reference.html):
-//   rhythm row = speaker, bass row = blob, upper row = dancer
-// Each figure is a 16x16 dot grid, one dot = 8 px (128 px square), drawn
-// with fillRect, no image data. The picture depends only on `beat` and the
-// excitement level from the lever:
-//   lv1 = lever at rest or just pushed, lv2 = building up, lv3 = peak
-// `beat` flips every beat (every half beat at lv3, double time). From lv2
-// notes float up on the beat; lv3 adds sparks and a flash at the bar head.
-// Drawn in the UI task (~30 fps while something moves).
-static constexpr int kDot = 8;
-static constexpr int kDanceW = 176, kDanceH = 176;   // the figure plus its waves, sparks and notes
-static constexpr int kDanceX = (lm::kCanvasW - kDanceW) / 2, kDanceY = (lm::kCanvasH - kDanceH) / 2 + 8;
-static constexpr int kFigX = (kDanceW - 16 * kDot) / 2;   // the figure's top-left in the sprite
-static constexpr int kFigY = 48;                         // room above for the rising notes
-
-static M5Canvas dance(&M5.Display);
-static int danceSlot = -1, lastDanceKey = -1;
-static int lastDanceStep = -1;
-static uint32_t lastDanceMs = 0;
-static lm::Rng danceRng(0);
-struct DanceNote { float x, y; };
-static DanceNote danceNotes[12];
-static int danceNoteCount = 0;
-
-static inline uint32_t hexc(uint32_t rgb) { return dance.color888((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF); }
-
-// one dot; x, y are grid coordinates (may be outside 0..15)
-static inline void dot(int x, int y, uint32_t c, int size = kDot)
-{
-  dance.fillRect(kFigX + x * kDot, kFigY + y * kDot, size, size, c);
-}
-
-static inline int roundi(float v) { return (int)floorf(v + 0.5f); }
-
-// rhythm row: speaker
-static void drawSpeaker(bool beat, int lv)
-{
-  const int b = beat ? -1 : 0;                             // hops one dot on the beat
-  const uint32_t edge = hexc(0x72243e), body = hexc(0xd4537e);
-  for (int y = 2; y <= 13; ++y) for (int x = 3; x <= 12; ++x) {
-    dot(x, y + b, (x == 3 || x == 12 || y == 2 || y == 13) ? edge : body);
-  }
-  const float r = beat ? (lv == 3 ? 3.2f : 2.8f) : 2.0f;  // the cone pushes out on the beat
-  const uint32_t cone = hexc(0x888780), rim = hexc(0x2c2c2a);
-  for (int y = 7; y <= 12; ++y) for (int x = 4; x <= 11; ++x) {
-    const float d = (x - 7.5f) * (x - 7.5f) + (y - 9.5f) * (y - 9.5f);
-    if (d <= r * r) { dot(x, y + b, d <= (r - 1.2f) * (r - 1.2f) ? cone : rim); }
-  }
-  dot(5, 4 + b, TFT_WHITE); dot(10, 4 + b, TFT_WHITE);     // eyes
-  dot(5, 5 + b, rim); dot(10, 5 + b, rim);
-  const uint32_t mouth = hexc(0x4b1528);
-  if (lv == 3) { dot(7, 5 + b, mouth); dot(8, 5 + b, mouth); }   // mouth opens
-  dot(4, 14, mouth); dot(5, 14, mouth); dot(10, 14, mouth); dot(11, 14, mouth);   // feet stay down
-  if (lv >= 2 && beat) {                                   // sound waves
-    const uint32_t w1 = hexc(0xf4c0d1), w2 = hexc(0xed93b1);
-    for (int y = 6; y <= 11; ++y) {
-      dot(1, y, w1); dot(14, y, w1);
-      if (lv == 3) { dot(-1, y, w2); dot(16, y, w2); }
-    }
-  }
-}
-
-// bass row: blob
-static void drawBlob(bool beat, int lv)
-{
-  const float w = beat ? 13.0f : 9.0f, h = beat ? 7.0f : 10.0f;   // squashed on the beat, stretched off it
-  const float yo = (!beat && lv >= 2) ? -2.0f * (lv - 1) : 0.0f;  // jumps higher as it builds up
-  const float cx = 7.5f, cy = 14.0f - h / 2 + 0.5f + yo;
-  const uint32_t dark = hexc(0x0f6e56), mid = hexc(0x1d9e75);
-  for (int y = 0; y < 16; ++y) for (int x = 0; x < 16; ++x) {
-    const float ax = (x - cx) / (w / 2), ay = (y - cy) / (h / 2);
-    const float v = ax * ax + ay * ay;
-    if (v <= 1.0f) { dot(x, y, v > 0.7f ? dark : mid); }
-  }
-  dot(roundi(cx - 3), roundi(cy - h / 4), hexc(0x9fe1cb));   // highlight
-  const int ey = roundi(cy - 1);
-  const uint32_t ink = hexc(0x04342c);
-  if (lv == 3) {                                               // ">  <" eyes
-    dot(5, ey, ink); dot(6, ey + 1, ink); dot(10, ey, ink); dot(9, ey + 1, ink);
-  } else {
-    dot(5, ey, TFT_WHITE); dot(10, ey, TFT_WHITE); dot(5, ey + 1, ink); dot(10, ey + 1, ink);
-  }
-  if (yo < 0) { const uint32_t sh = hexc(0x3a3a38); for (int x = 4; x <= 11; ++x) { dot(x, 15, sh); } }   // shadow
-}
-
-// upper row: dancer
-static void drawDancer(bool beat, int lv)
-{
-  const int b = (lv >= 2 && beat) ? -1 : 0;
-  const uint32_t sk = hexc(0xfac775), sh = hexc(0xef9f27), pa = hexc(0x854f0b), dk = hexc(0x412402);
-  for (int y = 2; y <= 5; ++y) for (int x = 6; x <= 9; ++x) { dot(x, y + b, sk); }   // head
-  dot(7, 3 + b, dk); dot(8, 3 + b, dk);                                               // eyes
-  if (lv == 3) { dot(7, 5 + b, dk); dot(8, 5 + b, dk); }                              // mouth
-  for (int y = 6; y <= 9; ++y) for (int x = 6; x <= 9; ++x) { dot(x, y + b, sh); }   // body
-  static constexpr int8_t upL[][2] = { { 5, 6 }, { 4, 5 }, { 3, 4 }, { 3, 3 } };
-  static constexpr int8_t dnL[][2] = { { 5, 7 }, { 4, 8 }, { 3, 9 } };
-  static constexpr int8_t upR[][2] = { { 10, 6 }, { 11, 5 }, { 12, 4 }, { 12, 3 } };
-  static constexpr int8_t dnR[][2] = { { 10, 7 }, { 11, 8 }, { 12, 9 } };
-  auto arm = [&](const int8_t (*a)[2], int n) { for (int i = 0; i < n; ++i) { dot(a[i][0], a[i][1] + b, sk); } };
-  if (lv == 3)   { arm(upL, 4); arm(upR, 4); }   // both hands up at the peak
-  else if (beat) { arm(upL, 4); arm(dnR, 3); }   // left and right in turn
-  else           { arm(dnL, 3); arm(upR, 4); }
-  static constexpr int8_t legBeat[][2] = { { 6, 10 }, { 6, 11 }, { 5, 12 }, { 5, 13 }, { 9, 10 }, { 9, 11 }, { 9, 12 }, { 9, 13 } };
-  static constexpr int8_t legOff[][2]  = { { 6, 10 }, { 6, 11 }, { 6, 12 }, { 6, 13 }, { 9, 10 }, { 9, 11 }, { 10, 12 }, { 10, 13 } };
-  const int8_t (*legs)[2] = beat ? legBeat : legOff;
-  for (int i = 0; i < 8; ++i) { dot(legs[i][0], legs[i][1] + b, pa); }
-}
-
-static void drawNote(int x, int y, uint32_t c)
-{
-  dot(x, y, c); dot(x + 1, y, c); dot(x + 1, y - 1, c); dot(x + 1, y - 2, c); dot(x + 2, y - 2, c);
-}
-
-// Lever amount (-1..1) to the excitement level: the same steps as the
-// engine's build-up (octave doubling at 0.7, octave shift at 0.92).
-static int danceLevel(float lever) { return lever >= 0.92f ? 3 : (lever >= 0.7f ? 2 : 1); }
-
-static void updateDancer(uint32_t now)
-{
-  const int solo = engine.running() ? engine.soloSlot() : -1;
-  if (solo != danceSlot) {
-    if (danceSlot >= 0) {
-      // the solo ended: take the figure away and give the strokes back
-      M5.Display.fillRect(kDanceX, kDanceY, kDanceW, kDanceH, TFT_BLACK);
-      redrawStrokes();
-    }
-    danceSlot = solo;
-    danceNoteCount = 0;
-    lastDanceStep = -1;
-    lastDanceKey = -1;
-    if (solo < 0) { return; }
-    if (danceRng.s == 0x9E3779B9u) { danceRng = lm::Rng(esp_random()); }
-  }
-  if (solo < 0) { return; }
-
-  const int lv = danceLevel(ui.lever);
-  const uint32_t tick = engine.tickInBar();
-  const uint32_t stepTicks = lv == 3 ? lm::kPPQN / 2 : lm::kPPQN;      // lv3: double time
-  const int step = (int)(engine.barCount() * (lm::kTicksPerBar / stepTicks) + tick / stepTicks);
-  const bool beat = (step & 1) == 0;
-  const uint32_t tickMs = 60000u / ((uint32_t)ui.bpm * lm::kPPQN);
-  const bool flash = lv == 3 && tick * (tickMs ? tickMs : 1) < 90;     // bar head flash
-  const float dt = lastDanceMs ? (now - lastDanceMs) / 1000.0f : 0.0f;
-
-  if (step != lastDanceStep) {
-    lastDanceStep = step;
-    if (lv >= 2 && beat && danceNoteCount < (int)(sizeof(danceNotes) / sizeof(danceNotes[0])) &&
-        danceRng.chance(lv == 3 ? 0.9f : 0.5f)) {
-      danceNotes[danceNoteCount++] = DanceNote{ 1.0f + danceRng.unit() * 12.0f, 12.0f };
-    }
-  }
-
-  // redraw on every change of pose, and at ~30 fps while notes or sparks move
-  const bool moving = danceNoteCount > 0 || lv == 3;
-  const int key = (beat ? 1 : 0) | (lv << 1) | ((flash ? 1 : 0) << 3) | (solo << 4);
-  if (key == lastDanceKey && (!moving || now - lastDanceMs < 33)) { return; }
-  lastDanceKey = key;
-  lastDanceMs = now;
-
-  if (!dance.getBuffer()) {
-    dance.setColorDepth(16);
-    dance.setPsram(true);
-    if (!dance.createSprite(kDanceW, kDanceH)) { return; }
-  }
-  dance.fillSprite(flash ? hexc(0x3a3a36) : TFT_BLACK);
-  const int row = (int)lm::slotRow(solo);
-  if (row == 0) { drawSpeaker(beat, lv); }
-  else if (row == 1) { drawBlob(beat, lv); }
-  else { drawDancer(beat, lv); }
-
-  static constexpr uint32_t kNoteColor[3] = { 0xed93b1, 0x5dcaa5, 0xfac775 };
-  const uint32_t nc = hexc(kNoteColor[row]);
-  int keep = 0;
-  for (int i = 0; i < danceNoteCount; ++i) {
-    DanceNote n = danceNotes[i];
-    n.y -= 7.2f * dt;                                       // 0.12 dot per frame at 60 fps
-    if (n.y <= -4.0f) { continue; }
-    drawNote(roundi(n.x), roundi(n.y), nc);
-    danceNotes[keep++] = n;
-  }
-  danceNoteCount = keep;
-
-  if (lv == 3) {                                            // sparks (half dots)
-    for (int k = 0; k < 5; ++k) { dot(danceRng.range(20) - 2, danceRng.range(18) - 3, TFT_WHITE, kDot / 2); }
-  }
-  dance.fillRect(kFigX - 16, kFigY + 15 * kDot, 160, 4, hexc(0x2c2c2a));   // floor
-  dance.pushSprite(kDanceX, kDanceY);
 }
 
 static void handleEncoders()
@@ -1051,10 +857,9 @@ static void updateScreen(uint32_t now)
 
 static void clearedBottom()
 {
-  // the whole screen was cleared: draw the status line and the dancer again
+  // the whole screen was cleared: draw the status line again
   status.shown = false;
   if (status.active) { status.dirty = true; }
-  lastDanceKey = -1;
 }
 
 static void ui_func(void*)
@@ -1072,7 +877,6 @@ static void ui_func(void*)
     updateScreen(now);
     updatePie(now);
     updateRandPie(now);
-    updateDancer(now);
     saveStore(now);
     lm::Clip* old;
     while (engine.takeFreed(old)) { delete old; }
