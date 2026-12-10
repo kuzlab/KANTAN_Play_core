@@ -40,6 +40,7 @@ namespace bb = kanplay_ns::def::button_bitmask;
 // --------------------------------------------------------------- settings
 static constexpr uint32_t kLongPressMs     = 300;
 static constexpr uint32_t kOverlayMs       = 1000;
+static constexpr uint32_t kStyleOverlayBars = 8;   // after a style button
 static constexpr int      kDefaultStyle    = 1;       // POP
 static constexpr int      kDefaultVolume   = 60;
 static constexpr int      kInitialSelected = 12;
@@ -471,6 +472,8 @@ static void handleButtons(uint32_t now)
       rebuildAll();          // each style plays its own variation of every slot
       markSettingsDirty();
       showMusicOverlay();
+      // the new style's name stays up for about 8 bars (at its tempo)
+      ui.overlayUntil = millis() + kStyleOverlayBars * 240000u / (uint32_t)ui.bpm;
     }
   }
 
